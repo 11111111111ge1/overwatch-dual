@@ -1,0 +1,19 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "OverwatchDualManager",
+  "outputfilename": "OverwatchDualManager",
+  "frontend:install": "",
+  "frontend:build": "",
+  "frontend:dev:watcher": "",
+  "frontend:dev:serverUrl": "",
+  "author": {
+    "name": "OverwatchDualRefs"
+  },
+  "info": {
+    "companyName": "OverwatchDualRefs",
+    "productName": "Overwatch Dual-ReFS Manager",
+    "productVersion": "1.0.0",
+    "copyright": "MIT",
+    "comments": "Overwatch CN/Global ReFS Dual-Version & Battle.net Account/Snapshot Manager"
+  }
+}

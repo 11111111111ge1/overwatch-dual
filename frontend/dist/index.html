@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>守望先锋双服 ReFS & 多账号管理器</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="workspace">
+    <!-- LEFT SIDEBAR -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">OW</div>
+        <div>
+          <div class="brand-title">双服 ReFS 管理器</div>
+          <div class="brand-sub">五区服多账号 · 快照联动</div>
+        </div>
+      </div>
+
+      <div class="side-status">
+        <div id="pill-active" class="pill pill-muted side-pill">检测中…</div>
+        <div class="side-kv">
+          <span>ReFS 盘</span>
+          <strong id="side-drive">--</strong>
+        </div>
+        <div class="side-kv">
+          <span>活动分支</span>
+          <strong id="side-branch">--</strong>
+        </div>
+        <div class="side-kv">
+          <span>当前账号</span>
+          <strong id="side-account" class="mono-ellipsis">--</strong>
+        </div>
+        <div class="side-kv">
+          <span>进程状态</span>
+          <strong id="side-proc">--</strong>
+        </div>
+      </div>
+
+      <nav class="side-nav">
+        <button class="nav-item active" data-tab="switch">
+          <span class="nav-dot"></span>
+          <span>多账号切换</span>
+        </button>
+        <button class="nav-item" data-tab="snapshots">
+          <span class="nav-dot"></span>
+          <span>快照管理</span>
+        </button>
+        <button class="nav-item" data-tab="deploy">
+          <span class="nav-dot"></span>
+          <span>ReFS 部署与校验</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <span class="nav-dot"></span>
+          <span>设置</span>
+        </button>
+      </nav>
+
+      <div class="side-footer">
+        <div class="side-quick-btns">
+          <button id="btn-save-cur-snap" class="btn btn-primary btn-sm" style="flex:1;">更新当前快照</button>
+          <button id="btn-refresh" class="btn btn-ghost btn-sm" title="刷新状态">刷新</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- RIGHT MAIN COLUMN -->
+    <div class="main-col">
+      <div id="quick-banner" class="quick-banner hidden">
+        <div class="quick-banner-left">
+          <span class="spinner"></span>
+          <span id="quick-banner-text">快捷切换模式…</span>
+        </div>
+        <button id="btn-cancel-autoquit" class="btn btn-ghost btn-sm">留在窗口</button>
+      </div>
+
+      <div id="season-banner" class="season-banner hidden">
+        <span id="season-banner-text">检测到新赛季已双服同步，可进行块克隆去重。</span>
+        <button id="btn-dedup-banner" class="btn btn-primary btn-xs" data-busy-lock>立即校验去重</button>
+      </div>
+
+      <div id="toast-bar" class="toast-bar hidden">
+        <span id="toast-text"></span>
+        <button id="btn-open-debug-from-toast" class="btn btn-ghost btn-xs">查看日志</button>
+      </div>
+
+      <main class="content">
+        <!-- TAB 1: MULTI-ACCOUNT + DUAL-REFS SWITCH -->
+        <section id="tab-switch" class="panel active">
+          <div class="page-head">
+            <div>
+              <h2>多账号与双服切换</h2>
+              <p>切换任意区服账号时，自动联动切换 ReFS 目录（国服 cn ↔ 国际服 kr）并刷新/合并恢复本地快照。</p>
+            </div>
+            <label class="checkbox-label" style="font-size:12px;">
+              <input type="checkbox" id="chk-nolaunch" />
+              <span>仅切目录与账号（不启动战网）</span>
+            </label>
+          </div>
+
+          <div class="status-grid">
+            <div class="card">
+              <div class="card-label">ReFS 虚拟磁盘</div>
+              <div id="st-drive-main" class="card-value">--</div>
+              <div id="st-drive-sub" class="card-sub">--</div>
+            </div>
+            <div class="card">
+              <div class="card-label">活动游戏目录（Overwatch）</div>
+              <div id="st-branch-main" class="card-value">--</div>
+              <div id="st-branch-sub" class="card-sub">--</div>
+            </div>
+            <div class="card">
+              <div class="card-label">当前战网账号与登录态</div>
+              <div id="st-bnet-main" class="card-value">--</div>
+              <div id="st-bnet-sub" class="card-sub">--</div>
+            </div>
+            <div class="card">
+              <div class="card-label">运行中进程</div>
+              <div id="st-proc-main" class="card-value">--</div>
+              <div id="st-proc-sub" class="card-sub">--</div>
+            </div>
+          </div>
+
+          <!-- Quick CN / Global Default Buttons -->
+          <div class="switch-hero">
+            <button id="btn-switch-cn" class="hero-btn hero-cn">
+              <span class="hero-tag">快速切换 · CN 国服默认</span>
+              <span class="hero-title">切到国服并启动</span>
+              <span id="hero-cn-desc" class="hero-desc">分支 cn · 默认账号 --</span>
+            </button>
+            <button id="btn-switch-global" class="hero-btn hero-global">
+              <span class="hero-tag">快速切换 · GLOBAL 国际服默认</span>
+              <span class="hero-title">切到国际服并启动</span>
+              <span id="hero-global-desc" class="hero-desc">分支 kr · 默认账号 --</span>
+            </button>
+          </div>
+
+          <!-- Multi-Account Book (All 5 Battle.net Regions: CN/TW/KR/US/EU) -->
+          <div class="card" style="margin-top:14px;">
+            <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+              <div class="region-filters" id="region-filters">
+                <button class="filter-pill active" data-region="ALL">全部区服</button>
+                <button class="filter-pill" data-region="CN">国服 CN</button>
+                <button class="filter-pill" data-region="TW">台服 TW</button>
+                <button class="filter-pill" data-region="KR">亚服 KR</button>
+                <button class="filter-pill" data-region="US">美服 US</button>
+                <button class="filter-pill" data-region="EU">欧服 EU</button>
+              </div>
+              <button id="btn-toggle-add" class="btn btn-primary btn-sm">+ 添加账号</button>
+            </div>
+
+            <!-- Inline Add Account Drawer -->
+            <div id="add-account-box" class="add-box hidden">
+              <div class="add-box-row">
+                <select id="add-region" class="select">
+                  <option value="CN">国服 (CN) → ReFS 国服</option>
+                  <option value="TW">台服 (TW) → ReFS 国际服</option>
+                  <option value="KR">亚服 (KR) → ReFS 国际服</option>
+                  <option value="US">美服 (US) → ReFS 国际服</option>
+                  <option value="EU">欧服 (EU) → ReFS 国际服</option>
+                </select>
+                <input type="text" id="add-account-input" list="saved-accounts-datalist" placeholder="输入邮箱或手机号（或下拉选已记住账号）" />
+                <datalist id="saved-accounts-datalist"></datalist>
+                <input type="text" id="add-note-input" placeholder="备注（可选）" style="max-width:160px;" />
+                <button id="btn-confirm-add" class="btn btn-primary btn-sm">添加到账号本</button>
+              </div>
+              <div class="add-box-row" style="margin-top:8px;justify-content:space-between;align-items:center;">
+                <span class="card-sub" style="margin:0;">
+                  新号未登过？选好区服后点右侧按钮，切好 ReFS 目录并启动战网，登录后（勾“记住密码”）自动收录。
+                </span>
+                <div style="display:flex;gap:6px;">
+                  <button id="btn-wait-login" class="btn btn-secondary btn-sm">启动战网并等待新号登录</button>
+                  <button id="btn-cancel-wait" class="btn btn-danger btn-sm hidden">取消等待</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="accounts-table" class="snap-list" style="margin-top:10px;"></div>
+          </div>
+
+          <div class="toolbar">
+            <span class="card-sub" style="margin:0;">常用维护</span>
+            <div class="toolbar-right">
+              <button id="btn-mount-quick" class="btn btn-secondary btn-sm">挂载 ReFS 盘</button>
+              <button id="btn-close-bnet" class="btn btn-secondary btn-sm">优雅关闭战网</button>
+              <button id="btn-shortcuts-quick" class="btn btn-secondary btn-sm">更新桌面双快捷方式</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: SNAPSHOTS -->
+        <section id="tab-snapshots" class="panel">
+          <div class="page-head">
+            <div>
+              <h2>本地 UnifiedAuth（DPAPI）快照</h2>
+              <p>按（账号 × 区服）独立隔离，默认合并恢复以免覆盖其他账号的新令牌。</p>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <div class="card-label">已保存快照</div>
+              <span id="snap-root-label" class="mono-dim">--</span>
+            </div>
+            <div id="snapshot-table" class="snap-list"></div>
+            <div class="notice">
+              安全边界：仅备份战网原生的 Windows DPAPI 加密 <code>UnifiedAuth</code> 注册表值，绝不保存明文密码、不触碰 <code>EncryptionKey</code> / <code>CacheDatabase</code> / <code>Identity</code>。换机或换 Windows 用户后 DPAPI 无法解密，重新登录一次即可。
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: DEPLOY -->
+        <section id="tab-deploy" class="panel">
+          <div class="page-head">
+            <div>
+              <h2>ReFS 部署与校验工具箱</h2>
+              <p>用于首次创建/挂载 ReFS Dev Drive 虚拟盘、块克隆自检与双服 SHA256 全量迁移。</p>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <div class="card-label">环境前置检查</div>
+              <button id="btn-preflight" class="btn btn-secondary btn-sm">运行检查</button>
+            </div>
+            <div id="preflight-result" class="kv-grid">
+              <div class="mono-dim">点击「运行检查」检测 Windows Dev Drive、VHDX、源目录分支与战网注册路径。</div>
+            </div>
+          </div>
+
+          <div class="tool-grid" style="margin-top:14px;">
+            <div class="card">
+              <div class="tool-title">1. 新建 ReFS Dev Drive 虚拟盘</div>
+              <div class="card-sub">按「设置」中的路径与容量新建可扩展 VHDX 并格式化为 4 KiB ReFS（需 UAC，绝不触碰物理分区）。</div>
+              <button id="btn-create-vhdx" class="btn btn-secondary" style="margin-top:10px;">新建 VHDX (UAC)</button>
+            </div>
+            <div class="card">
+              <div class="tool-title">2. 挂载已有 ReFS 虚拟盘</div>
+              <div class="card-sub">重启电脑后若虚拟盘未自动挂载，点此或直接切换时均会自动弹出 UAC 安全挂载。</div>
+              <button id="btn-mount-deploy" class="btn btn-secondary" style="margin-top:10px;">挂载 VHDX (UAC)</button>
+            </div>
+            <div class="card">
+              <div class="tool-title">3. ReFS 块克隆自检（64 MiB）</div>
+              <div class="card-sub">生成 64 MiB 随机文件做同卷复制，校验物理空间增量与 1 字节写时复制隔离，随后自动清理。</div>
+              <button id="btn-test-clone" class="btn btn-secondary" style="margin-top:10px;">运行块克隆测试</button>
+            </div>
+            <div class="card">
+              <div class="tool-title">4. 双服克隆迁移 + SHA256 全量校验</div>
+              <div class="card-sub">从国服/国际服源目录迁移到 ReFS 共享块并做全文件 SHA256 校验与定点修复（不改动原源目录）。</div>
+              <button id="btn-migrate" class="btn btn-warn" style="margin-top:10px;">开始双服迁移</button>
+            </div>
+            <div class="card">
+              <div class="tool-title">5. 赛季更新后双服块克隆去重</div>
+              <div id="dedup-status-desc" class="card-sub">比对国服/国际服版本前两位（如 2.26），对两份游戏中 SHA256 完全相同的文件重新进行 ReFS 块克隆去重。</div>
+              <button id="btn-dedup-deploy" class="btn btn-primary" data-busy-lock style="margin-top:10px;">立即校验并块克隆去重</button>
+            </div>
+            <div class="card">
+              <div class="tool-title">6. 更新桌面双快捷方式</div>
+              <div class="card-sub">将桌面的国服/国际服快捷方式指向本 GUI 程序（无黑色命令行窗口，切换完成自动关闭）。</div>
+              <button id="btn-shortcuts-deploy" class="btn btn-secondary" style="margin-top:10px;">创建/更新快捷方式</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: SETTINGS -->
+        <section id="tab-settings" class="panel">
+          <div class="page-head">
+            <div>
+              <h2>系统设置</h2>
+              <p>配置 ReFS 虚拟盘路径、战网启动器、默认快捷方式账号及快照选项。</p>
+            </div>
+          </div>
+          <form id="settings-form" class="settings-form">
+            <div class="form-section-title">ReFS 与目录配置</div>
+            <div class="form-grid">
+              <label>
+                <span>运行目录（存放 Overwatch-ReFS.vhdx）</span>
+                <div class="input-row">
+                  <input type="text" id="cfg-runtimeDir" />
+                  <button type="button" class="btn btn-ghost btn-sm" data-browse-dir="cfg-runtimeDir">浏览</button>
+                </div>
+              </label>
+              <label>
+                <span>战网启动器（Battle.net Launcher.exe / Battle.net.exe）</span>
+                <div class="input-row">
+                  <input type="text" id="cfg-launcher" />
+                  <button type="button" class="btn btn-ghost btn-sm" data-browse-file="cfg-launcher">浏览</button>
+                </div>
+              </label>
+              <label>
+                <span>盘符（D-Z）</span>
+                <input type="text" id="cfg-driveLetter" maxlength="1" />
+              </label>
+              <label>
+                <span>ReFS 卷标</span>
+                <input type="text" id="cfg-volumeLabel" />
+              </label>
+              <label>
+                <span>VHDX 最大容量（GiB）</span>
+                <input type="number" id="cfg-capacityGiB" min="100" max="2048" />
+              </label>
+              <label>
+                <span>国服分支 / 默认区服代码</span>
+                <div class="input-row">
+                  <input type="text" id="cfg-cnBranch" placeholder="cn" />
+                  <input type="text" id="cfg-cnRegion" placeholder="CN" />
+                </div>
+              </label>
+              <label>
+                <span>国际服分支 / 默认区服代码</span>
+                <div class="input-row">
+                  <input type="text" id="cfg-globalBranch" placeholder="kr" />
+                  <input type="text" id="cfg-globalRegion" placeholder="TW" />
+                </div>
+              </label>
+              <label>
+                <span>国服源目录（仅首次迁移用）</span>
+                <div class="input-row">
+                  <input type="text" id="cfg-cnSource" />
+                  <button type="button" class="btn btn-ghost btn-sm" data-browse-dir="cfg-cnSource">浏览</button>
+                </div>
+              </label>
+              <label>
+                <span>国际服源目录（仅首次迁移用）</span>
+                <div class="input-row">
+                  <input type="text" id="cfg-globalSource" />
+                  <button type="button" class="btn btn-ghost btn-sm" data-browse-dir="cfg-globalSource">浏览</button>
+                </div>
+              </label>
+            </div>
+
+            <div class="form-section-title" style="margin-top:16px;">默认快捷方式账号与快照开关</div>
+            <div class="toggle-row">
+              <label class="checkbox-label">
+                <input type="checkbox" id="cfg-enableAccountSwitch" />
+                <span>桌面国/国际双快捷方式切换时同时切默认账号</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="cfg-enableAuthSnapshot" />
+                <span>切换账号时自动刷新切出快照并合并恢复目标快照</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="cfg-autoCloseBattleNet" />
+                <span>切换前自动优雅关闭战网（不强杀游戏）</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="cfg-autoDedupOnSeasonUpdate" />
+                <span>新赛季自动校验去重（国服与国际服版本号前两位一致且为新赛季时，空闲打开管理器自动执行 ReFS 块克隆去重）</span>
+              </label>
+              <label class="checkbox-label">
+                <input type="checkbox" id="cfg-debugMode" />
+                <span>Debug 模式（单独拉出可拖动/缩放的实时日志控制台框）</span>
+              </label>
+            </div>
+
+            <div class="form-grid" style="margin-top:10px;">
+              <label>
+                <span>国服默认快捷方式账号</span>
+                <input type="text" id="cfg-cnAccount" />
+              </label>
+              <label>
+                <span>国际服默认快捷方式账号</span>
+                <input type="text" id="cfg-globalAccount" />
+              </label>
+              <label>
+                <span>国服启动语言（留空=保留当前界面语言）</span>
+                <input type="text" id="cfg-cnLanguage" placeholder="留空" />
+              </label>
+              <label>
+                <span>国际服启动语言（留空=保留当前界面语言）</span>
+                <input type="text" id="cfg-globalLanguage" placeholder="留空" />
+              </label>
+              <label>
+                <span>自定义 Battle.net.config 路径（留空=默认）</span>
+                <input type="text" id="cfg-battleNetConfigPath" placeholder="%APPDATA%\Battle.net\Battle.net.config" />
+              </label>
+              <label>
+                <span>自定义快照根目录（留空=默认 %LOCALAPPDATA%）</span>
+                <input type="text" id="cfg-snapshotRoot" placeholder="%LOCALAPPDATA%\OverwatchDualRefs\Snapshots" />
+              </label>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">保存设置</button>
+            </div>
+          </form>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- FLOATING / DETACHED DEBUG CONSOLE WINDOW (HIDDEN BY DEFAULT UNTIL DEBUG MODE IS ON) -->
+  <div id="debug-console" class="debug-console hidden">
+    <div id="debug-console-header" class="debug-console-header">
+      <div class="debug-console-title">
+        <span class="debug-dot"></span>
+        <span>Debug 控制台</span>
+      </div>
+      <div class="debug-console-actions">
+        <button id="btn-copy-log" class="btn btn-ghost btn-xs">复制</button>
+        <button id="btn-clear-log" class="btn btn-ghost btn-xs">清空</button>
+        <button id="btn-close-debug" class="btn btn-ghost btn-xs" title="关闭 Debug 模式">×</button>
+      </div>
+    </div>
+    <div id="log-box" class="log-box"></div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
