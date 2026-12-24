@@ -36,6 +36,14 @@ html, body {
   width: 100vw;
   overflow: hidden;
 }
+.workspace.no-sidebar .sidebar {
+  display: none;
+}
+.workspace.no-sidebar .content {
+  max-width: 1060px;
+  width: 100%;
+  margin: 0 auto;
+}
 
 /* LEFT SIDEBAR */
 .sidebar {
@@ -776,6 +784,22 @@ html, body {
   padding: 1px 5px;
   border-radius: 4px;
   font-family: Consolas, monospace;
+}
+
+.settings-wizard-card {
+  margin-top: 16px;
+}
+.settings-wizard-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.settings-wizard-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .uninst-list {

@@ -16,6 +16,7 @@ let wizardState = null;
 let uninstallPreview = null;
 let setupBannerDismissed = false;
 let killModalMode = null; // "stall" | "confirm" | null
+let lastNonWizardTab = "switch";
 
 function showGameKillModal(mode, title, descHtml, cancelText, confirmText) {
   killModalMode = mode;
@@ -52,25 +53,42 @@ async function executeForceKillGame() {
 }
 
 function switchTab(tabName) {
+  const workspace = document.querySelector(".workspace");
+  const isWizard = tabName === "wizard";
+  if (workspace) {
+    workspace.classList.toggle("no-sidebar", isWizard);
+  }
+  if (!isWizard) {
+    lastNonWizardTab = tabName;
+  }
   document.querySelectorAll(".nav-item").forEach(t => {
-    t.classList.toggle("active", t.dataset.tab === tabName);
+    t.classList.toggle("active", !isWizard && t.dataset.tab === tabName);
   });
   document.querySelectorAll(".panel").forEach(p => {
     p.classList.toggle("active", p.id === "tab-" + tabName);
   });
-  if (tabName === "wizard") {
-    if (wizardMode === "install") {
-      refreshInstallWizard(!wizardInitialized);
-    } else {
-      refreshUninstallPreview();
-    }
+}
+
+function openWizard(mode) {
+  const activePanel = document.querySelector(".panel.active");
+  if (activePanel && activePanel.id && activePanel.id !== "tab-wizard") {
+    lastNonWizardTab = activePanel.id.replace(/^tab-/, "");
   }
+  setWizardMode(mode);
+  switchTab("wizard");
 }
 
 function setWizardMode(mode) {
   wizardMode = mode === "uninstall" ? "uninstall" : "install";
-  document.getElementById("btn-mode-install").classList.toggle("active", wizardMode === "install");
-  document.getElementById("btn-mode-uninstall").classList.toggle("active", wizardMode === "uninstall");
+  const titleEl = document.getElementById("wizard-title");
+  const subEl = document.getElementById("wizard-subtitle");
+  if (wizardMode === "install") {
+    if (titleEl) titleEl.textContent = "首次安装引导";
+    if (subEl) subEl.textContent = "分步完成 ReFS 双服首次部署（支持中断续跑）。";
+  } else {
+    if (titleEl) titleEl.textContent = "卸载虚拟卷引导";
+    if (subEl) subEl.textContent = "按需安全卸载 ReFS 虚拟磁盘与清理本地受管文件。";
+  }
   document.getElementById("wizard-install-view").classList.toggle("hidden", wizardMode !== "install");
   document.getElementById("wizard-uninstall-view").classList.toggle("hidden", wizardMode !== "uninstall");
   if (wizardMode === "install") {
@@ -695,15 +713,17 @@ function setupEvents() {
   // Setup banner & Wizard events
   document.getElementById("btn-open-wizard-banner").addEventListener("click", () => {
     document.getElementById("setup-banner").classList.add("hidden");
-    switchTab("wizard");
-    setWizardMode("install");
+    openWizard("install");
   });
   document.getElementById("btn-dismiss-setup-banner").addEventListener("click", () => {
     setupBannerDismissed = true;
     document.getElementById("setup-banner").classList.add("hidden");
   });
-  document.getElementById("btn-mode-install").addEventListener("click", () => setWizardMode("install"));
-  document.getElementById("btn-mode-uninstall").addEventListener("click", () => setWizardMode("uninstall"));
+  document.getElementById("btn-wiz-back").addEventListener("click", () => {
+    switchTab(lastNonWizardTab || "switch");
+  });
+  document.getElementById("btn-settings-install-wizard").addEventListener("click", () => openWizard("install"));
+  document.getElementById("btn-settings-uninstall-wizard").addEventListener("click", () => openWizard("uninstall"));
 
   document.querySelectorAll("#wizard-stepper .step-chip").forEach(chip => {
     chip.addEventListener("click", () => setWizardStep(parseInt(chip.dataset.step, 10)));

@@ -51,10 +51,6 @@
           <span class="nav-dot"></span>
           <span>ReFS 部署与校验</span>
         </button>
-        <button class="nav-item" data-tab="wizard">
-          <span class="nav-dot"></span>
-          <span>安装 / 卸载引导</span>
-        </button>
         <button class="nav-item" data-tab="settings">
           <span class="nav-dot"></span>
           <span>设置</span>
@@ -86,7 +82,7 @@
       </div>
 
       <div id="setup-banner" class="setup-banner hidden">
-        <span id="setup-banner-text">尚未检测到 ReFS 虚拟盘部署，可使用「安装 / 卸载引导」按步骤完成首次配置。</span>
+        <span id="setup-banner-text">尚未检测到 ReFS 虚拟盘部署，可点击右侧按钮按步骤完成首次配置（也可在「设置」中打开）。</span>
         <div style="display:flex;gap:6px;">
           <button id="btn-open-wizard-banner" class="btn btn-primary btn-xs">进入安装引导</button>
           <button id="btn-dismiss-setup-banner" class="btn btn-ghost btn-xs">暂不提示</button>
@@ -274,17 +270,14 @@
           </div>
         </section>
 
-        <!-- TAB 4: INSTALL / UNINSTALL WIZARD -->
+        <!-- TAB 4: INSTALL / UNINSTALL WIZARD (NO SIDEBAR) -->
         <section id="tab-wizard" class="panel">
           <div class="page-head">
             <div>
-              <h2>安装与卸载引导</h2>
-              <p>分步完成 ReFS 双服首次部署（支持中断续跑），或按需安全卸载与清理本地文件。</p>
+              <h2 id="wizard-title">首次安装引导</h2>
+              <p id="wizard-subtitle">分步完成 ReFS 双服首次部署（支持中断续跑）。</p>
             </div>
-            <div class="wizard-mode-switch">
-              <button id="btn-mode-install" class="mode-pill active" data-wiz-mode="install">首次安装引导</button>
-              <button id="btn-mode-uninstall" class="mode-pill" data-wiz-mode="uninstall">卸载与清理引导</button>
-            </div>
+            <button id="btn-wiz-back" class="btn btn-ghost btn-sm">← 返回</button>
           </div>
 
           <!-- INSTALL WIZARD VIEW -->
@@ -630,6 +623,19 @@
               <button type="submit" class="btn btn-primary">保存设置</button>
             </div>
           </form>
+
+          <div class="card settings-wizard-card">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-label">安装与卸载引导</div>
+            </div>
+            <div class="settings-wizard-row">
+              <div class="card-sub" style="margin:0;">进入独立的安装引导完成 ReFS 虚拟盘部署与迁移，或进入卸载引导安全弹出/删除虚拟卷与本地文件。</div>
+              <div class="settings-wizard-actions">
+                <button type="button" id="btn-settings-install-wizard" class="btn btn-secondary btn-sm">安装引导</button>
+                <button type="button" id="btn-settings-uninstall-wizard" class="btn btn-danger btn-sm">卸载虚拟卷</button>
+              </div>
+            </div>
+          </div>
         </section>
       </main>
     </div>

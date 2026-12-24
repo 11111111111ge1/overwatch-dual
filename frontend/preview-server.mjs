@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.join(__dirname, "dist");
 const mockFile = path.join(__dirname, "dev-mock.js");
-const port = Number(process.env.PORT || 4173);
+const portArg = process.argv.find((a) => a.startsWith("--port="));
+const port = Number(portArg ? portArg.split("=")[1] : process.env.PORT || 4173);
 const host = "127.0.0.1";
 
 const MIME = {
@@ -78,7 +79,22 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(fullPath).pipe(res);
 });
 
+server.on("error", (err) => {
+  if (err && err.code === "EADDRINUSE") {
+    console.error(`[UI Preview] Port ${port} is already in use. Open http://${host}:${port}/ or pass --port=4174.`);
+    process.exit(1);
+  }
+  console.error("[UI Preview] Server error:", err);
+  process.exit(1);
+});
+
 server.listen(port, host, () => {
   console.log(`[UI Preview] Serving frontend/dist with Dev Mock at http://${host}:${port}/`);
-  console.log("[UI Preview] Production files in frontend/dist/ are NOT modified.");
+  console.log("[UI Preview] Production files in frontend/dist/ are NOT modified. Press Ctrl+C to stop.");
 });
+
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, () => {
+    server.close(() => process.exit(0));
+  });
+}
