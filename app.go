@@ -25,6 +25,28 @@ type App struct {
 	cfgPath       string
 	startupMode   StartupMode
 	waitLoginStop chan struct{}
+	watcherStop   chan struct{}
+	watcherOnce   sync.Once
+}
+
+var (
+	gameProcessNames = []string{"Overwatch.exe", "NeacLoader.exe"}
+
+	listMatchingProcessesFn  = winapi.ListMatchingProcesses
+	getProcessCreationTimeFn = winapi.GetProcessCreationTime
+	forceKillProcessesFn     = winapi.ForceKillProcesses
+	eventsEmitFn             = runtime.EventsEmit
+	windowUnminimiseFn       = runtime.WindowUnminimise
+	windowShowFn             = runtime.WindowShow
+	neacStallThreshold       = 30 * time.Second
+	neacPollInterval         = 2 * time.Second
+	neacInitialDelay         = 1500 * time.Millisecond
+)
+
+type GameProcessStatus struct {
+	OverwatchRunning  bool     `json:"overwatchRunning"`
+	NeacLoaderRunning bool     `json:"neacLoaderRunning"`
+	Processes         []string `json:"processes"`
 }
 
 type StartupMode struct {
@@ -84,6 +106,162 @@ func NewApp(startupMode StartupMode) *App {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	a.watcherStop = make(chan struct{})
+	go a.watchNeacLoaderLoop(a.watcherStop)
+}
+
+func (a *App) shutdown(ctx context.Context) {
+	a.watcherOnce.Do(func() {
+		if a.watcherStop != nil {
+			close(a.watcherStop)
+		}
+	})
+}
+
+// watchNeacLoaderLoop polls every 2s for NeacLoader.exe running without Overwatch.exe.
+// If NeacLoader.exe stays running for >= 30s without Overwatch.exe starting, it alerts the UI.
+func (a *App) watchNeacLoaderLoop(stopCh <-chan struct{}) {
+	stallThreshold := neacStallThreshold
+	ticker := time.NewTicker(neacPollInterval)
+	defer ticker.Stop()
+
+	var (
+		neacStartedAt time.Time
+		prompted      bool
+		trackedPIDs   map[uint32]bool
+	)
+
+	checkOnce := func() {
+		procs, err := listMatchingProcessesFn(gameProcessNames)
+		if err != nil {
+			return
+		}
+		var (
+			owRunning bool
+			neacPIDs  []uint32
+		)
+		for _, p := range procs {
+			if strings.EqualFold(p.Name, "Overwatch.exe") {
+				owRunning = true
+			} else if strings.EqualFold(p.Name, "NeacLoader.exe") {
+				neacPIDs = append(neacPIDs, p.PID)
+			}
+		}
+
+		if owRunning || len(neacPIDs) == 0 {
+			if prompted && a.ctx != nil {
+				eventsEmitFn(a.ctx, "app:game-launch-stalled-cleared", map[string]any{
+					"overwatchRunning": owRunning,
+				})
+			}
+			neacStartedAt = time.Time{}
+			prompted = false
+			trackedPIDs = nil
+			return
+		}
+
+		// NeacLoader.exe is running and Overwatch.exe is not.
+		// Check if any currently running PID was already tracked; if not, treat as a fresh launch attempt.
+		hasOverlap := false
+		for _, pid := range neacPIDs {
+			if trackedPIDs[pid] {
+				hasOverlap = true
+				break
+			}
+		}
+		if neacStartedAt.IsZero() || !hasOverlap {
+			earliest := time.Now()
+			for _, pid := range neacPIDs {
+				if ct, err := getProcessCreationTimeFn(pid); err == nil && !ct.IsZero() && ct.Before(earliest) {
+					earliest = ct
+				}
+			}
+			neacStartedAt = earliest
+			prompted = false
+			trackedPIDs = make(map[uint32]bool, len(neacPIDs))
+		}
+		for _, pid := range neacPIDs {
+			trackedPIDs[pid] = true
+		}
+
+		elapsed := time.Since(neacStartedAt)
+		if !prompted && elapsed >= stallThreshold {
+			prompted = true
+			sec := int(elapsed.Seconds())
+			a.emitLog("info", fmt.Sprintf("检测到 NeacLoader.exe 已运行 %d 秒但 Overwatch.exe 仍未启动，弹出强制关闭提示。", sec))
+			if a.ctx != nil {
+				windowUnminimiseFn(a.ctx)
+				windowShowFn(a.ctx)
+				eventsEmitFn(a.ctx, "app:game-launch-stalled", map[string]any{
+					"elapsedSeconds": sec,
+					"pids":           neacPIDs,
+				})
+			}
+		}
+	}
+
+	// Run one check shortly after startup in case NeacLoader.exe was already stuck.
+	select {
+	case <-stopCh:
+		return
+	case <-time.After(neacInitialDelay):
+		checkOnce()
+	}
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			checkOnce()
+		}
+	}
+}
+
+// GetGameProcessStatus returns live status of Overwatch.exe and NeacLoader.exe.
+func (a *App) GetGameProcessStatus() GameProcessStatus {
+	procs, _ := listMatchingProcessesFn(gameProcessNames)
+	st := GameProcessStatus{Processes: []string{}}
+	seen := map[string]bool{}
+	for _, p := range procs {
+		if strings.EqualFold(p.Name, "Overwatch.exe") {
+			st.OverwatchRunning = true
+		} else if strings.EqualFold(p.Name, "NeacLoader.exe") {
+			st.NeacLoaderRunning = true
+		}
+		if !seen[p.Name] {
+			seen[p.Name] = true
+			st.Processes = append(st.Processes, p.Name)
+		}
+	}
+	return st
+}
+
+// ForceKillGame forcefully terminates Overwatch.exe and NeacLoader.exe (with UAC fallback if elevated).
+func (a *App) ForceKillGame() ActionResult {
+	a.emitLog("info", "正在强制关闭游戏与 NeacLoader.exe 进程…")
+	killed, stillAlive, err := forceKillProcessesFn(gameProcessNames, func(m string) {
+		a.emitLog("info", m)
+	})
+	if len(killed) == 0 && len(stillAlive) == 0 && err == nil {
+		msg := "当前未检测到运行中的游戏（Overwatch.exe）或 NeacLoader.exe 进程"
+		a.emitLog("info", msg)
+		return ActionResult{Success: true, Message: msg}
+	}
+	if len(stillAlive) > 0 {
+		msg := fmt.Sprintf("部分进程未能结束（%s）", strings.Join(stillAlive, ", "))
+		if err != nil {
+			msg += "：" + err.Error()
+		}
+		a.emitLog("err", msg)
+		return ActionResult{Success: false, Message: msg}
+	}
+	if a.ctx != nil {
+		eventsEmitFn(a.ctx, "app:game-launch-stalled-cleared", map[string]any{"killed": killed})
+	}
+	msg := "已强制关闭：" + strings.Join(killed, ", ")
+	a.emitLog("ok", msg)
+	return ActionResult{Success: true, Message: msg}
 }
 
 func (a *App) emitLog(level, msg string) {
@@ -99,7 +277,7 @@ func (a *App) emitLog(level, msg string) {
 	if a.ctx == nil {
 		return
 	}
-	runtime.EventsEmit(a.ctx, "app:log", map[string]string{
+	eventsEmitFn(a.ctx, "app:log", map[string]string{
 		"time":  ts,
 		"level": level,
 		"text":  msg,
@@ -182,7 +360,7 @@ func (a *App) GetStatus() SystemStatus {
 	}
 	st.BattleNetConfig = battlenet.ReadConfigState(cfg.EffectiveBattleNetConfigPath())
 	st.UnifiedAuthCount, st.UnifiedAuthNames = battlenet.CountLiveUnifiedAuthValues()
-	procs, _ := winapi.ListMatchingProcesses([]string{"Overwatch.exe", "Battle.net.exe", "Battle.net Launcher.exe", "Agent.exe"})
+	procs, _ := winapi.ListMatchingProcesses([]string{"Overwatch.exe", "NeacLoader.exe", "Battle.net.exe", "Battle.net Launcher.exe", "Agent.exe"})
 	if procs == nil {
 		procs = []winapi.ProcessInfo{}
 	}
@@ -670,4 +848,83 @@ func (a *App) BrowseFile(title string, pattern string) string {
 		return ""
 	}
 	return file
+}
+
+// GetInstallWizardState returns environment readiness, detected paths, and per-step completion for the Install Wizard.
+func (a *App) GetInstallWizardState() refs.InstallWizardState {
+	return refs.GetInstallWizardState(a.GetConfig())
+}
+
+// LaunchBattleNet starts the configured Battle.net launcher (used in Install Wizard to locate the game folder).
+func (a *App) LaunchBattleNet() ActionResult {
+	cfg := a.GetConfig()
+	if _, err := os.Stat(cfg.Launcher); err != nil {
+		msg := "未找到战网启动器：" + cfg.Launcher
+		a.emitLog("err", msg)
+		return ActionResult{Success: false, Message: msg}
+	}
+	if err := winapi.LaunchDetached(cfg.Launcher); err != nil {
+		msg := "启动战网失败：" + err.Error()
+		a.emitLog("err", msg)
+		return ActionResult{Success: false, Message: msg}
+	}
+	a.emitLog("ok", "已启动战网客户端，请在《守望先锋》页面定位游戏目录为 "+cfg.ActiveDir())
+	return ActionResult{Success: true, Message: "已启动战网客户端"}
+}
+
+// DismountVHDX safely dismounts the ReFS virtual disk via UAC.
+func (a *App) DismountVHDX() ActionResult {
+	if err := a.beginOp(); err != nil {
+		return ActionResult{Success: false, Message: err.Error()}
+	}
+	defer a.endOp()
+
+	err := refs.DismountVHDX(a.GetConfig(), func(m string) { a.emitLog("info", m) })
+	if err != nil {
+		a.emitLog("err", err.Error())
+		return ActionResult{Success: false, Message: err.Error()}
+	}
+	a.emitLog("ok", "ReFS 虚拟盘已安全卸载。")
+	return ActionResult{Success: true, Message: "ReFS 虚拟盘已安全卸载"}
+}
+
+// GetUninstallPreview returns all managed artifacts (shortcuts, VHDX, snapshots, config) for review before uninstalling.
+func (a *App) GetUninstallPreview() refs.UninstallPreview {
+	return refs.GetUninstallPreview(a.GetConfig())
+}
+
+// RunUninstall removes only the selected managed items without touching original game sources or Battle.net config.
+func (a *App) RunUninstall(opts refs.UninstallOptions) refs.UninstallResult {
+	if err := a.beginOp(); err != nil {
+		return refs.UninstallResult{Success: false, Message: err.Error(), Errors: []string{err.Error()}}
+	}
+	defer a.endOp()
+
+	emitUI := func(level, msg string) {
+		if opts.RemoveConfig {
+			if a.ctx != nil {
+				runtime.EventsEmit(a.ctx, "app:log", map[string]string{
+					"time":  time.Now().Format("15:04:05"),
+					"level": level,
+					"text":  msg,
+				})
+			}
+			return
+		}
+		a.emitLog(level, msg)
+	}
+
+	cfg := a.GetConfig()
+	res, err := refs.RunUninstall(cfg, opts, func(m string) { emitUI("info", m) })
+	if opts.RemoveConfig && err == nil {
+		a.mu.Lock()
+		a.cfg = config.DefaultConfig()
+		a.mu.Unlock()
+	}
+	if err != nil {
+		emitUI("err", res.Message)
+	} else {
+		emitUI("ok", res.Message)
+	}
+	return res
 }

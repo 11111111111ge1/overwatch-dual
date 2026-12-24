@@ -1,0 +1,228 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func isolateConfigEnv(t *testing.T) (localAppData, appData, userProfile string) {
+	t.Helper()
+	base := t.TempDir()
+	localAppData = filepath.Join(base, "LocalAppData")
+	appData = filepath.Join(base, "AppData")
+	userProfile = filepath.Join(base, "UserProfile")
+	t.Setenv("LOCALAPPDATA", localAppData)
+	t.Setenv("APPDATA", appData)
+	t.Setenv("USERPROFILE", userProfile)
+	return localAppData, appData, userProfile
+}
+
+func TestDefaultConfigAndPaths(t *testing.T) {
+	localAppData, appData, _ := isolateConfigEnv(t)
+
+	cfg := DefaultConfig()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("DefaultConfig().Validate() unexpected error: %v", err)
+	}
+	if cfg.DriveLetter != "R" || cfg.CapacityGiB != 200 || cfg.CNBranch != "cn" || cfg.GlobalBranch != "kr" {
+		t.Fatalf("unexpected default fields: %+v", cfg)
+	}
+	if cfg.DriveRoot() != `R:\` {
+		t.Errorf("DriveRoot() = %q, want %q", cfg.DriveRoot(), `R:\`)
+	}
+	if cfg.ActiveDir() != `R:\Overwatch` || cfg.CNDir() != `R:\Overwatch-CN` || cfg.GlobalDir() != `R:\Overwatch-Global` {
+		t.Errorf("unexpected ReFS dirs: active=%q cn=%q global=%q", cfg.ActiveDir(), cfg.CNDir(), cfg.GlobalDir())
+	}
+	if cfg.VHDXPath() != filepath.Join(cfg.RuntimeDir, "Overwatch-ReFS.vhdx") {
+		t.Errorf("unexpected VHDXPath: %q", cfg.VHDXPath())
+	}
+
+	wantCfgPath := filepath.Join(localAppData, "OverwatchDualRefs", "config.json")
+	if got := DefaultConfigPath(); got != wantCfgPath {
+		t.Errorf("DefaultConfigPath() = %q, want %q", got, wantCfgPath)
+	}
+	wantSnap := filepath.Join(localAppData, "OverwatchDualRefs", "Snapshots")
+	if got := cfg.EffectiveSnapshotRoot(); got != wantSnap {
+		t.Errorf("EffectiveSnapshotRoot() = %q, want %q", got, wantSnap)
+	}
+	wantBnet := filepath.Join(appData, "Battle.net", "Battle.net.config")
+	if got := cfg.EffectiveBattleNetConfigPath(); got != wantBnet {
+		t.Errorf("EffectiveBattleNetConfigPath() = %q, want %q", got, wantBnet)
+	}
+
+	cfg.SnapshotRoot = `D:\CustomSnaps`
+	cfg.BattleNetConfigPath = `D:\Custom\Battle.net.config`
+	if cfg.EffectiveSnapshotRoot() != `D:\CustomSnaps` {
+		t.Errorf("custom SnapshotRoot not respected")
+	}
+	if cfg.EffectiveBattleNetConfigPath() != `D:\Custom\Battle.net.config` {
+		t.Errorf("custom BattleNetConfigPath not respected")
+	}
+}
+
+func TestConfigValidate(t *testing.T) {
+	isolateConfigEnv(t)
+
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"drive C forbidden", func(c *Config) { c.DriveLetter = "C" }},
+		{"drive lowercase", func(c *Config) { c.DriveLetter = "r" }},
+		{"volume label spaces", func(c *Config) { c.VolumeLabel = "Bad Label" }},
+		{"capacity too small", func(c *Config) { c.CapacityGiB = 50 }},
+		{"capacity too large", func(c *Config) { c.CapacityGiB = 4096 }},
+		{"same branches", func(c *Config) { c.GlobalBranch = c.CNBranch }},
+		{"empty region", func(c *Config) { c.CNRegion = "  " }},
+		{"relative runtimeDir", func(c *Config) { c.RuntimeDir = "relative/path" }},
+		{"relative launcher", func(c *Config) { c.Launcher = "Battle.net.exe" }},
+		{"account with comma", func(c *Config) { c.CNAccount = "a@b.com,c@d.com" }},
+		{"account too long", func(c *Config) { c.GlobalAccount = strings.Repeat("a", 129) }},
+		{"invalid language", func(c *Config) { c.CNLanguage = "zh CN!" }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			tc.mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Errorf("expected Validate() error for case %q", tc.name)
+			}
+		})
+	}
+}
+
+func TestTryImportPSD1(t *testing.T) {
+	isolateConfigEnv(t)
+
+	if _, ok := tryImportPSD1(filepath.Join(t.TempDir(), "missing.psd1")); ok {
+		t.Fatalf("expected ok=false for missing file")
+	}
+
+	dir := t.TempDir()
+	psd1Path := filepath.Join(dir, "settings.psd1")
+	content := `@{
+  # Comment line
+  DriveLetter = 's'
+  VolumeLabel = 'OW-Custom'
+  CapacityGiB = 250
+  CNSource = 'D:\Games\OW-CN'
+  GlobalSource = 'D:\Games\OW-Global'
+  Launcher = 'D:\Battle.net\Battle.net Launcher.exe'
+  CNBranch = 'cn'
+  GlobalBranch = 'us'
+  CNRegion = 'CN'
+  GlobalRegion = 'US'
+  CNAccount = 'cn@example.com'
+  GlobalAccount = 'us@example.com'
+  CNLanguage = 'zhCN'
+  GlobalLanguage = 'enUS'
+  BattleNetConfigPath = 'D:\Custom\Battle.net.config'
+  SnapshotRoot = 'D:\Custom\Snaps'
+  EnableAccountSwitch = $true
+  EnableAuthSnapshot = $true
+  AutoCloseBattleNet = $false
+}`
+	if err := os.WriteFile(psd1Path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write psd1: %v", err)
+	}
+
+	cfg, ok := tryImportPSD1(psd1Path)
+	if !ok {
+		t.Fatalf("expected ok=true for valid psd1")
+	}
+	if cfg.RuntimeDir != dir {
+		t.Errorf("RuntimeDir = %q, want %q", cfg.RuntimeDir, dir)
+	}
+	if cfg.DriveLetter != "S" || cfg.VolumeLabel != "OW-Custom" || cfg.CapacityGiB != 250 {
+		t.Errorf("unexpected drive/volume/capacity: %+v", cfg)
+	}
+	if cfg.CNSource != `D:\Games\OW-CN` || cfg.GlobalSource != `D:\Games\OW-Global` {
+		t.Errorf("unexpected sources: %+v", cfg)
+	}
+	if cfg.GlobalBranch != "us" || cfg.GlobalRegion != "US" {
+		t.Errorf("unexpected global branch/region: %+v", cfg)
+	}
+	if cfg.CNAccount != "cn@example.com" || cfg.GlobalAccount != "us@example.com" {
+		t.Errorf("unexpected accounts: %+v", cfg)
+	}
+	if cfg.CNLanguage != "zhCN" || cfg.GlobalLanguage != "enUS" {
+		t.Errorf("unexpected languages: %+v", cfg)
+	}
+	if !cfg.EnableAccountSwitch || !cfg.EnableAuthSnapshot || cfg.AutoCloseBattleNet {
+		t.Errorf("unexpected booleans: switch=%v snap=%v autoclose=%v",
+			cfg.EnableAccountSwitch, cfg.EnableAuthSnapshot, cfg.AutoCloseBattleNet)
+	}
+}
+
+func TestSaveAndLoadRoundTrip(t *testing.T) {
+	isolateConfigEnv(t)
+
+	cfg := DefaultConfig()
+	cfg.DriveLetter = "t" // Save should normalize to uppercase "T"
+	cfg.CapacityGiB = 300
+	cfg.CNAccount = "cn_test@example.com"
+	cfg.GlobalAccount = "gl_test@example.com"
+	cfg.EnableAccountSwitch = true
+	cfg.LastDedupSeason = "2.26"
+	cfg.LastDedupBytes = 123456789
+
+	if err := Save(cfg); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+
+	loaded, path, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if path != DefaultConfigPath() {
+		t.Errorf("Load() path = %q, want %q", path, DefaultConfigPath())
+	}
+	if loaded.DriveLetter != "T" || loaded.CapacityGiB != 300 || loaded.CNAccount != "cn_test@example.com" {
+		t.Errorf("loaded config mismatch: %+v", loaded)
+	}
+	if loaded.LastDedupSeason != "2.26" || loaded.LastDedupBytes != 123456789 {
+		t.Errorf("loaded dedup fields mismatch: %+v", loaded)
+	}
+
+	// Save rejects invalid config
+	bad := cfg
+	bad.CapacityGiB = 10
+	if err := Save(bad); err == nil {
+		t.Fatalf("expected Save() to fail for invalid capacity")
+	}
+
+	// Load returns error on malformed JSON
+	if err := os.WriteFile(DefaultConfigPath(), []byte("{invalid json"), 0o600); err != nil {
+		t.Fatalf("write malformed json: %v", err)
+	}
+	if _, _, err := Load(); err == nil {
+		t.Fatalf("expected Load() error on malformed JSON")
+	}
+}
+
+func TestLoadAutoImportsPSD1(t *testing.T) {
+	_, _, userProfile := isolateConfigEnv(t)
+
+	runtimeDir := filepath.Join(userProfile, "Overwatch-Dual-Test")
+	if err := os.MkdirAll(runtimeDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	psd1 := filepath.Join(runtimeDir, "settings.psd1")
+	if err := os.WriteFile(psd1, []byte("@{\n  DriveLetter = 'V'\n  CapacityGiB = 220\n}\n"), 0o600); err != nil {
+		t.Fatalf("write psd1: %v", err)
+	}
+
+	cfg, cfgPath, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if cfg.DriveLetter != "V" || cfg.CapacityGiB != 220 {
+		t.Fatalf("expected imported PSD1 values, got %+v", cfg)
+	}
+	if _, err := os.Stat(cfgPath); err != nil {
+		t.Fatalf("expected config.json to be persisted after PSD1 import: %v", err)
+	}
+}

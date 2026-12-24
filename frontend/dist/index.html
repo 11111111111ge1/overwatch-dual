@@ -51,6 +51,10 @@
           <span class="nav-dot"></span>
           <span>ReFS 部署与校验</span>
         </button>
+        <button class="nav-item" data-tab="wizard">
+          <span class="nav-dot"></span>
+          <span>安装 / 卸载引导</span>
+        </button>
         <button class="nav-item" data-tab="settings">
           <span class="nav-dot"></span>
           <span>设置</span>
@@ -58,6 +62,7 @@
       </nav>
 
       <div class="side-footer">
+        <button id="btn-force-kill-game" class="btn btn-danger btn-sm side-kill-btn" title="强制结束 Overwatch.exe 与 NeacLoader.exe（解决国服授权失败卡在“正在游戏中”）">强制关闭游戏</button>
         <div class="side-quick-btns">
           <button id="btn-save-cur-snap" class="btn btn-primary btn-sm" style="flex:1;">更新当前快照</button>
           <button id="btn-refresh" class="btn btn-ghost btn-sm" title="刷新状态">刷新</button>
@@ -78,6 +83,14 @@
       <div id="season-banner" class="season-banner hidden">
         <span id="season-banner-text">检测到新赛季已双服同步，可进行块克隆去重。</span>
         <button id="btn-dedup-banner" class="btn btn-primary btn-xs" data-busy-lock>立即校验去重</button>
+      </div>
+
+      <div id="setup-banner" class="setup-banner hidden">
+        <span id="setup-banner-text">尚未检测到 ReFS 虚拟盘部署，可使用「安装 / 卸载引导」按步骤完成首次配置。</span>
+        <div style="display:flex;gap:6px;">
+          <button id="btn-open-wizard-banner" class="btn btn-primary btn-xs">进入安装引导</button>
+          <button id="btn-dismiss-setup-banner" class="btn btn-ghost btn-xs">暂不提示</button>
+        </div>
       </div>
 
       <div id="toast-bar" class="toast-bar hidden">
@@ -261,7 +274,241 @@
           </div>
         </section>
 
-        <!-- TAB 4: SETTINGS -->
+        <!-- TAB 4: INSTALL / UNINSTALL WIZARD -->
+        <section id="tab-wizard" class="panel">
+          <div class="page-head">
+            <div>
+              <h2>安装与卸载引导</h2>
+              <p>分步完成 ReFS 双服首次部署（支持中断续跑），或按需安全卸载与清理本地文件。</p>
+            </div>
+            <div class="wizard-mode-switch">
+              <button id="btn-mode-install" class="mode-pill active" data-wiz-mode="install">首次安装引导</button>
+              <button id="btn-mode-uninstall" class="mode-pill" data-wiz-mode="uninstall">卸载与清理引导</button>
+            </div>
+          </div>
+
+          <!-- INSTALL WIZARD VIEW -->
+          <div id="wizard-install-view">
+            <div id="wizard-stepper" class="wizard-stepper">
+              <button class="step-chip active" data-step="1"><span class="step-num">1</span><span class="step-label">环境与路径</span></button>
+              <button class="step-chip" data-step="2"><span class="step-num">2</span><span class="step-label">ReFS 虚拟盘</span></button>
+              <button class="step-chip" data-step="3"><span class="step-num">3</span><span class="step-label">自检与迁移</span></button>
+              <button class="step-chip" data-step="4"><span class="step-num">4</span><span class="step-label">绑定战网目录</span></button>
+              <button class="step-chip" data-step="5"><span class="step-num">5</span><span class="step-label">快捷方式与完成</span></button>
+            </div>
+
+            <!-- STEP 1: ENV & PATHS -->
+            <div id="wiz-step-1" class="card wiz-step-card">
+              <div class="card-header">
+                <div class="card-label">步骤 1 / 5 · 环境检测与路径配置</div>
+                <div style="display:flex;gap:6px;">
+                  <button id="btn-wiz-autodetect" class="btn btn-secondary btn-sm">自动探测路径</button>
+                  <button id="btn-wiz-recheck-1" class="btn btn-ghost btn-sm">重新检测</button>
+                </div>
+              </div>
+              <div id="wiz-env-grid" class="kv-grid" style="margin-bottom:14px;"></div>
+
+              <div class="form-grid">
+                <label>
+                  <span>运行目录（存放 Overwatch-ReFS.vhdx，需纯 ASCII 路径）</span>
+                  <div class="input-row">
+                    <input type="text" id="wiz-runtimeDir" />
+                    <button type="button" class="btn btn-ghost btn-sm" data-browse-dir="wiz-runtimeDir">浏览</button>
+                  </div>
+                </label>
+                <label>
+                  <span>战网启动器（Battle.net Launcher.exe）</span>
+                  <div class="input-row">
+                    <input type="text" id="wiz-launcher" />
+                    <button type="button" class="btn btn-ghost btn-sm" data-browse-file="wiz-launcher">浏览</button>
+                  </div>
+                </label>
+                <label>
+                  <span>ReFS 盘符（D-Z）与最大容量（GiB）</span>
+                  <div class="input-row">
+                    <input type="text" id="wiz-driveLetter" maxlength="1" style="max-width:72px;" />
+                    <input type="number" id="wiz-capacityGiB" min="100" max="2048" />
+                  </div>
+                </label>
+                <label>
+                  <span>ReFS 卷标</span>
+                  <input type="text" id="wiz-volumeLabel" />
+                </label>
+                <label>
+                  <span>国服游戏源目录（.build.info 为 cn）</span>
+                  <div class="input-row">
+                    <input type="text" id="wiz-cnSource" />
+                    <button type="button" class="btn btn-ghost btn-sm" data-browse-dir="wiz-cnSource">浏览</button>
+                  </div>
+                </label>
+                <label>
+                  <span>国际服游戏源目录（.build.info 为 kr）</span>
+                  <div class="input-row">
+                    <input type="text" id="wiz-globalSource" />
+                    <button type="button" class="btn btn-ghost btn-sm" data-browse-dir="wiz-globalSource">浏览</button>
+                  </div>
+                </label>
+              </div>
+              <div class="wiz-step-actions">
+                <button id="btn-wiz-save-step1" class="btn btn-primary" data-busy-lock>保存配置并进入下一步</button>
+              </div>
+            </div>
+
+            <!-- STEP 2: CREATE / MOUNT VHDX -->
+            <div id="wiz-step-2" class="card wiz-step-card hidden">
+              <div class="card-header">
+                <div class="card-label">步骤 2 / 5 · 创建或挂载 ReFS Dev Drive 虚拟磁盘</div>
+                <span id="wiz-step2-badge" class="pill pill-muted">检测中…</span>
+              </div>
+              <p id="wiz-step2-desc" class="card-sub" style="margin-bottom:12px;">
+                将创建一个独立的可扩展 VHDX 文件并格式化为 4 KiB ReFS Dev Drive，绝不触碰任何物理磁盘分区。
+              </p>
+              <div id="wiz-step2-info" class="kv-grid" style="margin-bottom:12px;"></div>
+              <div class="wiz-step-actions">
+                <button id="btn-wiz-create-vhdx" class="btn btn-primary" data-busy-lock>新建 ReFS 虚拟盘 (UAC)</button>
+                <button id="btn-wiz-mount-vhdx" class="btn btn-secondary" data-busy-lock>挂载已有虚拟盘 (UAC)</button>
+              </div>
+            </div>
+
+            <!-- STEP 3: BLOCK CLONE TEST & MIGRATE -->
+            <div id="wiz-step-3" class="card wiz-step-card hidden">
+              <div class="card-header">
+                <div class="card-label">步骤 3 / 5 · 块克隆自检与双服克隆迁移</div>
+                <span id="wiz-step3-badge" class="pill pill-muted">检测中…</span>
+              </div>
+              <p class="card-sub" style="margin-bottom:12px;">
+                建议先运行 64 MiB 块克隆自检确认 ReFS 写时复制生效，再执行双服迁移（复制国服 → 卷内块克隆 → 覆盖国际服差异 → 全量 SHA256 校验）。原源目录保持不变。
+              </p>
+              <div id="wiz-step3-info" class="kv-grid" style="margin-bottom:12px;"></div>
+              <div id="wiz-clone-result" class="notice hidden" style="margin-bottom:12px;"></div>
+              <div class="wiz-step-actions">
+                <button id="btn-wiz-test-clone" class="btn btn-secondary" data-busy-lock>1. 运行 64 MiB 块克隆自检</button>
+                <button id="btn-wiz-migrate" class="btn btn-primary" data-busy-lock>2. 开始双服克隆迁移与校验</button>
+              </div>
+            </div>
+
+            <!-- STEP 4: BIND PRODUCT.DB -->
+            <div id="wiz-step-4" class="card wiz-step-card hidden">
+              <div class="card-header">
+                <div class="card-label">步骤 4 / 5 · 在战网中绑定活动游戏目录</div>
+                <span id="wiz-step4-badge" class="pill pill-muted">检测中…</span>
+              </div>
+              <div class="notice" style="margin-top:0;margin-bottom:12px;">
+                <div><strong>操作指引：</strong></div>
+                <div style="margin-top:4px;">1. 点击下方「启动战网客户端」，切换到《守望先锋》游戏页；</div>
+                <div>2. 点击「开始」旁边的齿轮图标（或「定位游戏 / Locate the game」）；</div>
+                <div>3. 选择固定活动目录：<code id="wiz-active-dir-code">R:\Overwatch</code>，等待战网校验完成；</div>
+                <div>4. 完成后点击下方「重新检测绑定状态」。</div>
+              </div>
+              <div class="wiz-step-actions">
+                <button id="btn-wiz-copy-active" class="btn btn-secondary">复制活动目录路径</button>
+                <button id="btn-wiz-launch-bnet" class="btn btn-primary" data-busy-lock>启动战网客户端</button>
+                <button id="btn-wiz-recheck-4" class="btn btn-ghost">重新检测绑定状态</button>
+              </div>
+            </div>
+
+            <!-- STEP 5: SHORTCUTS & DONE -->
+            <div id="wiz-step-5" class="card wiz-step-card hidden">
+              <div class="card-header">
+                <div class="card-label">步骤 5 / 5 · 创建桌面快捷方式并完成部署</div>
+                <span id="wiz-step5-badge" class="pill pill-muted">检测中…</span>
+              </div>
+              <p class="card-sub" style="margin-bottom:12px;">
+                创建无黑框 GUI 快捷方式（<code>守望先锋-国服（ReFS）.lnk</code> 与 <code>守望先锋-国际服（ReFS）.lnk</code>），双击即可自动切换目录、账号与快照并启动战网。
+              </p>
+              <div id="wiz-step5-summary" class="kv-grid" style="margin-bottom:12px;"></div>
+              <div class="wiz-step-actions">
+                <button id="btn-wiz-shortcuts" class="btn btn-primary" data-busy-lock>创建 / 更新桌面双快捷方式</button>
+                <button id="btn-wiz-go-switch" class="btn btn-secondary">前往多账号切换</button>
+              </div>
+            </div>
+
+            <div class="toolbar">
+              <button id="btn-wiz-prev" class="btn btn-ghost btn-sm">← 上一步</button>
+              <span id="wiz-progress-text" class="card-sub" style="margin:0;">--</span>
+              <div style="display:flex;gap:6px;">
+                <button id="btn-wiz-refresh" class="btn btn-ghost btn-sm">刷新向导状态</button>
+                <button id="btn-wiz-next" class="btn btn-secondary btn-sm">下一步 →</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- UNINSTALL WIZARD VIEW -->
+          <div id="wizard-uninstall-view" class="hidden">
+            <div class="card">
+              <div class="card-header">
+                <div class="card-label">快捷清理方案</div>
+                <button id="btn-uninst-refresh" class="btn btn-ghost btn-sm">刷新预览</button>
+              </div>
+              <div class="preset-row">
+                <button id="btn-preset-light" class="btn btn-secondary btn-sm">仅删快捷方式与配置（保留 VHDX）</button>
+                <button id="btn-preset-dismount" class="btn btn-secondary btn-sm">弹出 VHDX 并删快捷方式（保留磁盘文件）</button>
+                <button id="btn-preset-full" class="btn btn-danger btn-sm">完全卸载并删除 VHDX（释放全部空间）</button>
+              </div>
+            </div>
+
+            <div class="card" style="margin-top:12px;">
+              <div class="card-header">
+                <div class="card-label">当前受管项目预览</div>
+                <button id="btn-uninst-close-bnet" class="btn btn-secondary btn-sm hidden" data-busy-lock>优雅关闭战网</button>
+              </div>
+              <div id="uninst-preview-grid" class="kv-grid"></div>
+            </div>
+
+            <div class="card" style="margin-top:12px;">
+              <div class="card-header">
+                <div class="card-label">选择要卸载 / 清理的内容</div>
+              </div>
+              <div class="toggle-row" style="border:none;padding:0;background:transparent;">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="uninst-shortcuts" checked />
+                  <span id="uninst-shortcuts-label">删除本工具创建的桌面快捷方式</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="uninst-dismount" />
+                  <span id="uninst-dismount-label">安全卸载（弹出）ReFS 虚拟磁盘（需要 UAC）</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="uninst-delete-vhdx" />
+                  <span id="uninst-delete-vhdx-label" style="color:#ff9e9e;">永久删除 ReFS 虚拟磁盘文件（Overwatch-ReFS.vhdx，包含其中的双服游戏副本）</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="uninst-snapshots" />
+                  <span id="uninst-snapshots-label">删除本地 UnifiedAuth（DPAPI）登录态快照</span>
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="uninst-config" />
+                  <span id="uninst-config-label">删除本地配置、账号本与日志（%LOCALAPPDATA%\OverwatchDualRefs）</span>
+                </label>
+              </div>
+
+              <div id="uninst-danger-guard" class="danger-guard hidden">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="uninst-confirm-danger" />
+                  <span>我已知晓：删除 <code>Overwatch-ReFS.vhdx</code> 将永久移除虚拟盘内的游戏副本且无法撤销（若需继续游玩，请在战网中重新定位原游戏目录）。</span>
+                </label>
+              </div>
+
+              <div class="notice">
+                安全承诺：卸载过程<strong>绝不会</strong>修改或删除你的原始游戏源目录、战网客户端、<code>Battle.net.config</code> 或 Windows 注册表中的 <code>UnifiedAuth</code> 登录态。
+              </div>
+
+              <div class="wiz-step-actions" style="margin-top:14px;">
+                <button id="btn-run-uninstall" class="btn btn-danger" data-busy-lock>执行卸载 / 清理</button>
+              </div>
+            </div>
+
+            <div id="uninst-result-card" class="card hidden" style="margin-top:12px;">
+              <div class="card-header">
+                <div class="card-label">卸载结果</div>
+                <span id="uninst-result-pill" class="pill pill-muted">--</span>
+              </div>
+              <div id="uninst-result-body" class="card-sub"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: SETTINGS -->
         <section id="tab-settings" class="panel">
           <div class="page-head">
             <div>
@@ -385,6 +632,23 @@
           </form>
         </section>
       </main>
+    </div>
+  </div>
+
+  <!-- FORCE KILL / GAME LAUNCH STALLED MODAL -->
+  <div id="game-kill-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="game-kill-modal-title">
+      <div class="modal-header">
+        <span class="modal-warn-dot"></span>
+        <h3 id="game-kill-modal-title" class="modal-title">检测到游戏可能未启动成功</h3>
+      </div>
+      <p id="game-kill-modal-desc" class="modal-desc">
+        后台进程 <code>NeacLoader.exe</code> 已运行超过 30 秒，但未检测到《守望先锋》启动。是否强制关闭游戏？
+      </p>
+      <div class="modal-actions">
+        <button id="btn-kill-modal-cancel" class="btn btn-ghost btn-sm">暂不关闭</button>
+        <button id="btn-kill-modal-confirm" class="btn btn-danger btn-sm">强制关闭游戏</button>
+      </div>
     </div>
   </div>
 

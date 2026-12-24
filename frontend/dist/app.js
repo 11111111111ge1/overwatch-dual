@@ -9,6 +9,294 @@ let debugMode = false;
 const logHistory = [];
 
 let autoDedupTriggered = false;
+let wizardMode = "install"; // "install" | "uninstall"
+let wizardStep = 1;
+let wizardInitialized = false;
+let wizardState = null;
+let uninstallPreview = null;
+let setupBannerDismissed = false;
+let killModalMode = null; // "stall" | "confirm" | null
+
+function showGameKillModal(mode, title, descHtml, cancelText, confirmText) {
+  killModalMode = mode;
+  document.getElementById("game-kill-modal-title").textContent = title;
+  document.getElementById("game-kill-modal-desc").innerHTML = descHtml;
+  document.getElementById("btn-kill-modal-cancel").textContent = cancelText || "暂不关闭";
+  document.getElementById("btn-kill-modal-confirm").textContent = confirmText || "强制关闭游戏";
+  document.getElementById("game-kill-modal").classList.remove("hidden");
+}
+
+function hideGameKillModal() {
+  killModalMode = null;
+  document.getElementById("game-kill-modal").classList.add("hidden");
+}
+
+async function executeForceKillGame() {
+  const btn = document.getElementById("btn-force-kill-game");
+  const confirmBtn = document.getElementById("btn-kill-modal-confirm");
+  if (btn) btn.disabled = true;
+  if (confirmBtn) confirmBtn.disabled = true;
+  try {
+    const res = await App().ForceKillGame();
+    hideGameKillModal();
+    if (res) {
+      showToast(res.success ? "ok" : "err", res.message);
+    }
+    await refreshAll();
+  } catch (e) {
+    appendLog("err", "强制关闭游戏失败：" + e);
+  } finally {
+    if (btn) btn.disabled = false;
+    if (confirmBtn) confirmBtn.disabled = false;
+  }
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll(".nav-item").forEach(t => {
+    t.classList.toggle("active", t.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".panel").forEach(p => {
+    p.classList.toggle("active", p.id === "tab-" + tabName);
+  });
+  if (tabName === "wizard") {
+    if (wizardMode === "install") {
+      refreshInstallWizard(!wizardInitialized);
+    } else {
+      refreshUninstallPreview();
+    }
+  }
+}
+
+function setWizardMode(mode) {
+  wizardMode = mode === "uninstall" ? "uninstall" : "install";
+  document.getElementById("btn-mode-install").classList.toggle("active", wizardMode === "install");
+  document.getElementById("btn-mode-uninstall").classList.toggle("active", wizardMode === "uninstall");
+  document.getElementById("wizard-install-view").classList.toggle("hidden", wizardMode !== "install");
+  document.getElementById("wizard-uninstall-view").classList.toggle("hidden", wizardMode !== "uninstall");
+  if (wizardMode === "install") {
+    refreshInstallWizard(!wizardInitialized);
+  } else {
+    refreshUninstallPreview();
+  }
+}
+
+function setWizardStep(step) {
+  wizardStep = Math.max(1, Math.min(5, step));
+  if (wizardState && currentCfg) {
+    renderInstallWizard(wizardState, currentCfg, false);
+  }
+}
+
+async function refreshInstallWizard(jumpToRecommended = false) {
+  try {
+    currentCfg = await App().GetConfig();
+    wizardState = await App().GetInstallWizardState();
+    if (jumpToRecommended && wizardState && wizardState.recommendedStep) {
+      wizardStep = wizardState.recommendedStep;
+      wizardInitialized = true;
+    }
+    renderInstallWizard(wizardState, currentCfg, true);
+  } catch (e) {
+    appendLog("err", "获取安装引导状态失败：" + e);
+  }
+}
+
+function renderInstallWizard(ws, cfg, syncInputs) {
+  const doneArr = ws.stepsDone || [false, false, false, false, false];
+  const doneCount = doneArr.filter(Boolean).length;
+
+  // Stepper chips
+  document.querySelectorAll("#wizard-stepper .step-chip").forEach(chip => {
+    const s = parseInt(chip.dataset.step, 10);
+    const isDone = !!doneArr[s - 1];
+    chip.classList.toggle("active", s === wizardStep);
+    chip.classList.toggle("done", isDone);
+    const numEl = chip.querySelector(".step-num");
+    if (numEl) numEl.textContent = isDone ? "✓" : String(s);
+  });
+
+  for (let i = 1; i <= 5; i++) {
+    const card = document.getElementById("wiz-step-" + i);
+    if (card) card.classList.toggle("hidden", i !== wizardStep);
+  }
+
+  document.getElementById("btn-wiz-prev").disabled = wizardStep <= 1;
+  document.getElementById("btn-wiz-next").disabled = wizardStep >= 5;
+  document.getElementById("wiz-progress-text").textContent = ws.allDone
+    ? "全部 5 步已完成，可随时前往「多账号切换」开始使用！"
+    : `已完成 ${doneCount} / 5 步 · 建议当前处理：步骤 ${ws.recommendedStep}`;
+
+  const pre = ws.preflight || {};
+
+  // Step 1: Env & paths
+  const envItems = [
+    ["Windows 版本", pre.windowsVersion || "未知", true],
+    ["Dev Drive (ReFS) 支持", pre.devDriveSupported ? "支持" : "不支持（需 Win11 22H2+）", !!pre.devDriveSupported],
+    ["宿主机剩余空间", fmtGiB(pre.hostFreeBytes), (pre.hostFreeBytes || 0) > 20 * 1024 ** 3],
+    ["战网启动器", pre.launcherExists ? "已就绪" : (ws.detectedLauncher ? "可自动探测" : "未找到"), !!pre.launcherExists],
+    [
+      "国服源目录",
+      pre.cnSourceStatus && pre.cnSourceStatus.exists && !pre.cnSourceStatus.error
+        ? `${pre.cnSourceStatus.branch} (${pre.cnSourceStatus.version || "ok"})`
+        : ws.dualMigrated ? "已迁移（无需源目录）" : (ws.detectedCNSource ? "可自动探测" : "未就绪"),
+      ws.dualMigrated || (pre.cnSourceStatus && pre.cnSourceStatus.exists && !pre.cnSourceStatus.error && pre.cnSourceStatus.branch === cfg.cnBranch)
+    ],
+    [
+      "国际服源目录",
+      pre.globalSourceStatus && pre.globalSourceStatus.exists && !pre.globalSourceStatus.error
+        ? `${pre.globalSourceStatus.branch} (${pre.globalSourceStatus.version || "ok"})`
+        : ws.dualMigrated ? "已迁移（无需源目录）" : (ws.detectedGlobalSource ? "可自动探测" : "未就绪"),
+      ws.dualMigrated || (pre.globalSourceStatus && pre.globalSourceStatus.exists && !pre.globalSourceStatus.error && pre.globalSourceStatus.branch === cfg.globalBranch)
+    ],
+  ];
+  document.getElementById("wiz-env-grid").innerHTML = envItems.map(([k, v, ok]) => `
+    <div class="kv-item"><span class="kv-k">${escapeHtml(k)}</span><span class="kv-v ${ok ? "kv-ok" : "kv-bad"}">${escapeHtml(v)}</span></div>
+  `).join("");
+
+  if (syncInputs) {
+    document.getElementById("wiz-runtimeDir").value = cfg.runtimeDir || "";
+    document.getElementById("wiz-launcher").value = cfg.launcher || "";
+    document.getElementById("wiz-driveLetter").value = cfg.driveLetter || "R";
+    document.getElementById("wiz-capacityGiB").value = cfg.capacityGiB || 200;
+    document.getElementById("wiz-volumeLabel").value = cfg.volumeLabel || "Overwatch-ReFS";
+    document.getElementById("wiz-cnSource").value = cfg.cnSource || "";
+    document.getElementById("wiz-globalSource").value = cfg.globalSource || "";
+  }
+
+  // Step 2: VHDX
+  const b2 = document.getElementById("wiz-step2-badge");
+  if (ws.vhdxReady) {
+    b2.textContent = "已就绪";
+    b2.className = "pill pill-cn";
+  } else if (pre.vhdxExists) {
+    b2.textContent = "已创建，待挂载";
+    b2.className = "pill pill-global";
+  } else {
+    b2.textContent = "待创建";
+    b2.className = "pill pill-muted";
+  }
+  const vhdxPath = (cfg.runtimeDir || "") + "\\Overwatch-ReFS.vhdx";
+  const s2Items = [
+    ["VHDX 文件", pre.vhdxExists ? `已存在 (${fmtGiB(pre.vhdxSizeBytes)})` : "尚未创建", !!pre.vhdxExists],
+    ["目标路径", vhdxPath, true],
+    ["挂载状态", pre.driveReady ? `${cfg.driveLetter}:\\ (${pre.driveFileSystem} / ${pre.driveLabel})` : `${cfg.driveLetter}:\\ 未挂载`, !!ws.vhdxReady],
+    ["虚拟盘可用空间", pre.driveReady ? fmtGiB(pre.driveFreeBytes) : "--", !!ws.vhdxReady],
+  ];
+  document.getElementById("wiz-step2-info").innerHTML = s2Items.map(([k, v, ok]) => `
+    <div class="kv-item"><span class="kv-k">${escapeHtml(k)}</span><span class="kv-v ${ok ? "kv-ok" : "kv-bad"}">${escapeHtml(v)}</span></div>
+  `).join("");
+  document.getElementById("btn-wiz-create-vhdx").classList.toggle("hidden", !!pre.vhdxExists);
+  document.getElementById("btn-wiz-mount-vhdx").classList.toggle("hidden", !pre.vhdxExists || !!ws.vhdxReady);
+
+  // Step 3: Clone test & migrate
+  const b3 = document.getElementById("wiz-step3-badge");
+  if (ws.dualMigrated) {
+    b3.textContent = "双服已就绪";
+    b3.className = "pill pill-cn";
+  } else if (ws.vhdxReady) {
+    b3.textContent = "待迁移";
+    b3.className = "pill pill-global";
+  } else {
+    b3.textContent = "需先挂载虚拟盘";
+    b3.className = "pill pill-muted";
+  }
+  const fmtDir = (d) => (d && d.exists) ? `${d.branch || "?"} (${d.version || "ok"})` : "无";
+  const s3Items = [
+    ["活动目录 (Overwatch)", fmtDir(ws.activeFolder), !!(ws.activeFolder && ws.activeFolder.exists && !ws.activeFolder.error)],
+    ["国服备份 (Overwatch-CN)", fmtDir(ws.cnFolder), !!(ws.cnFolder && ws.cnFolder.exists && !ws.cnFolder.error)],
+    ["国际服备份 (Overwatch-Global)", fmtDir(ws.globalFolder), !!(ws.globalFolder && ws.globalFolder.exists && !ws.globalFolder.error)],
+    ["迁移状态", ws.dualMigrated ? "已完成双服 ReFS 部署" : "尚未完成双服迁移", !!ws.dualMigrated],
+  ];
+  document.getElementById("wiz-step3-info").innerHTML = s3Items.map(([k, v, ok]) => `
+    <div class="kv-item"><span class="kv-k">${escapeHtml(k)}</span><span class="kv-v ${ok ? "kv-ok" : "kv-bad"}">${escapeHtml(v)}</span></div>
+  `).join("");
+  document.getElementById("btn-wiz-migrate").disabled = !ws.vhdxReady || !!ws.dualMigrated;
+  document.getElementById("btn-wiz-test-clone").disabled = !ws.vhdxReady;
+
+  // Step 4: Bind product.db
+  const b4 = document.getElementById("wiz-step4-badge");
+  if (pre.productDBOk) {
+    b4.textContent = "已绑定";
+    b4.className = "pill pill-cn";
+  } else {
+    b4.textContent = "未绑定";
+    b4.className = "pill pill-muted";
+  }
+  document.getElementById("wiz-active-dir-code").textContent = `${cfg.driveLetter || "R"}:\\Overwatch`;
+
+  // Step 5: Shortcuts & summary
+  const b5 = document.getElementById("wiz-step5-badge");
+  if (ws.shortcutsReady) {
+    b5.textContent = "已创建";
+    b5.className = "pill pill-cn";
+  } else {
+    b5.textContent = "待创建";
+    b5.className = "pill pill-muted";
+  }
+  const s5Items = [
+    ["1. 环境与路径", doneArr[0] ? "已完成" : "待完善", doneArr[0]],
+    ["2. ReFS 虚拟磁盘", doneArr[1] ? "已就绪" : "未就绪", doneArr[1]],
+    ["3. 双服克隆迁移", doneArr[2] ? "已完成" : "未完成", doneArr[2]],
+    ["4. 战网目录绑定", doneArr[3] ? "已绑定" : "未绑定", doneArr[3]],
+    ["5. 桌面双快捷方式", doneArr[4] ? "已创建" : "未创建", doneArr[4]],
+  ];
+  document.getElementById("wiz-step5-summary").innerHTML = s5Items.map(([k, v, ok]) => `
+    <div class="kv-item"><span class="kv-k">${escapeHtml(k)}</span><span class="kv-v ${ok ? "kv-ok" : "kv-bad"}">${escapeHtml(v)}</span></div>
+  `).join("");
+}
+
+function updateUninstallBtnState() {
+  const s = document.getElementById("uninst-shortcuts").checked;
+  const d = document.getElementById("uninst-dismount").checked;
+  const del = document.getElementById("uninst-delete-vhdx").checked;
+  const sn = document.getElementById("uninst-snapshots").checked;
+  const cf = document.getElementById("uninst-config").checked;
+  const guard = document.getElementById("uninst-danger-guard");
+  const confirmDanger = document.getElementById("uninst-confirm-danger").checked;
+
+  guard.classList.toggle("hidden", !del);
+  const anyChecked = s || d || del || sn || cf;
+  document.getElementById("btn-run-uninstall").disabled = !anyChecked || (del && !confirmDanger);
+}
+
+async function refreshUninstallPreview() {
+  try {
+    uninstallPreview = await App().GetUninstallPreview();
+    renderUninstallPreview(uninstallPreview);
+  } catch (e) {
+    appendLog("err", "获取卸载预览失败：" + e);
+  }
+}
+
+function renderUninstallPreview(p) {
+  const scCount = (p.shortcuts || []).length;
+  const procs = p.runningProcesses || [];
+  const items = [
+    ["受管桌面快捷方式", scCount > 0 ? `${scCount} 个` : "无", scCount === 0],
+    ["ReFS 虚拟磁盘", p.vhdxExists ? `存在 (${fmtGiB(p.vhdxSizeBytes)})` : "不存在", !p.vhdxExists],
+    ["虚拟盘挂载状态", p.driveMounted ? `已挂载 (${p.driveRoot})` : "未挂载", !p.driveMounted],
+    ["本地 UnifiedAuth 快照", p.snapshotCount > 0 ? `${p.snapshotCount} 份` : "无", p.snapshotCount === 0],
+    ["本地配置目录", p.configDirExists ? p.configDir : "不存在", !p.configDirExists],
+    ["运行中相关进程", procs.length > 0 ? procs.join(", ") : "空闲（已退出）", procs.length === 0],
+  ];
+  document.getElementById("uninst-preview-grid").innerHTML = items.map(([k, v, ok]) => `
+    <div class="kv-item"><span class="kv-k">${escapeHtml(k)}</span><span class="kv-v ${ok ? "kv-ok" : "kv-bad"}">${escapeHtml(v)}</span></div>
+  `).join("");
+
+  document.getElementById("btn-uninst-close-bnet").classList.toggle("hidden", procs.length === 0);
+  document.getElementById("uninst-shortcuts-label").textContent =
+    `删除本工具创建的桌面快捷方式（当前检测到 ${scCount} 个）`;
+  document.getElementById("uninst-dismount-label").textContent =
+    `安全卸载（弹出）ReFS 虚拟磁盘 ${p.driveRoot}（需要 UAC，当前：${p.driveMounted ? "已挂载" : "未挂载"}）`;
+  document.getElementById("uninst-delete-vhdx-label").textContent =
+    `永久删除 ReFS 虚拟磁盘文件（${p.vhdxExists ? fmtGiB(p.vhdxSizeBytes) : "不存在"}，路径：${p.vhdxPath}）`;
+  document.getElementById("uninst-snapshots-label").textContent =
+    `删除本地 UnifiedAuth（DPAPI）登录态快照（当前 ${p.snapshotCount} 份）`;
+  document.getElementById("uninst-config-label").textContent =
+    `删除本地配置、账号本与日志（${p.configDir}）`;
+
+  updateUninstallBtnState();
+}
 
 function setDebugMode(enabled, persist = true) {
   debugMode = !!enabled;
@@ -173,7 +461,9 @@ function renderStatus(st, cfg) {
     const names = [...new Set(st.runningProcesses.map(p => p.name))];
     document.getElementById("st-proc-main").textContent = names.join(", ");
     document.getElementById("st-proc-sub").textContent = names.includes("Overwatch.exe")
-      ? "请先退出《守望先锋》游戏"
+      ? "《守望先锋》运行中（如需强杀可点左下角「强制关闭游戏」）"
+      : names.includes("NeacLoader.exe")
+      ? "检测到 NeacLoader.exe 后台运行，若游戏未启动可点左下角「强制关闭游戏」"
       : cfg.autoCloseBattleNet ? "切换时自动优雅关闭战网并等 Agent 退出" : "切换前请先手动退出战网";
   }
 
@@ -399,12 +689,199 @@ function makeDebugDraggable() {
 function setupEvents() {
   // Left sidebar nav
   document.querySelectorAll(".nav-item").forEach(btn => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".nav-item").forEach(t => t.classList.remove("active"));
-      document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
-      btn.classList.add("active");
-      document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  // Setup banner & Wizard events
+  document.getElementById("btn-open-wizard-banner").addEventListener("click", () => {
+    document.getElementById("setup-banner").classList.add("hidden");
+    switchTab("wizard");
+    setWizardMode("install");
+  });
+  document.getElementById("btn-dismiss-setup-banner").addEventListener("click", () => {
+    setupBannerDismissed = true;
+    document.getElementById("setup-banner").classList.add("hidden");
+  });
+  document.getElementById("btn-mode-install").addEventListener("click", () => setWizardMode("install"));
+  document.getElementById("btn-mode-uninstall").addEventListener("click", () => setWizardMode("uninstall"));
+
+  document.querySelectorAll("#wizard-stepper .step-chip").forEach(chip => {
+    chip.addEventListener("click", () => setWizardStep(parseInt(chip.dataset.step, 10)));
+  });
+  document.getElementById("btn-wiz-prev").addEventListener("click", () => setWizardStep(wizardStep - 1));
+  document.getElementById("btn-wiz-next").addEventListener("click", () => setWizardStep(wizardStep + 1));
+  document.getElementById("btn-wiz-refresh").addEventListener("click", () => refreshInstallWizard(false));
+  document.getElementById("btn-wiz-recheck-1").addEventListener("click", () => refreshInstallWizard(false));
+  document.getElementById("btn-wiz-recheck-4").addEventListener("click", async () => {
+    await refreshInstallWizard(false);
+    if (wizardState && wizardState.preflight && wizardState.preflight.productDBOk) {
+      showToast("ok", "已检测到战网绑定到活动目录！可进入下一步。");
+    } else {
+      showToast("info", "暂未检测到 product.db 绑定，请确认已在战网完成“定位游戏”。");
+    }
+  });
+
+  document.getElementById("btn-wiz-autodetect").addEventListener("click", async () => {
+    await refreshInstallWizard(false);
+    if (!wizardState) return;
+    let found = 0;
+    if (wizardState.detectedLauncher) {
+      document.getElementById("wiz-launcher").value = wizardState.detectedLauncher;
+      found++;
+    }
+    if (wizardState.detectedCNSource) {
+      document.getElementById("wiz-cnSource").value = wizardState.detectedCNSource;
+      found++;
+    }
+    if (wizardState.detectedGlobalSource) {
+      document.getElementById("wiz-globalSource").value = wizardState.detectedGlobalSource;
+      found++;
+    }
+    showToast(found > 0 ? "ok" : "info", found > 0 ? `已自动填充 ${found} 项探测到的路径，请核对后保存。` : "未自动探测到新的路径，请点击「浏览」手动选择。");
+  });
+
+  document.getElementById("btn-wiz-save-step1").addEventListener("click", async () => {
+    if (!currentCfg) currentCfg = await App().GetConfig();
+    const next = Object.assign({}, currentCfg, {
+      runtimeDir: document.getElementById("wiz-runtimeDir").value.trim(),
+      launcher: document.getElementById("wiz-launcher").value.trim(),
+      driveLetter: document.getElementById("wiz-driveLetter").value.trim().toUpperCase(),
+      capacityGiB: parseInt(document.getElementById("wiz-capacityGiB").value, 10) || 200,
+      volumeLabel: document.getElementById("wiz-volumeLabel").value.trim(),
+      cnSource: document.getElementById("wiz-cnSource").value.trim(),
+      globalSource: document.getElementById("wiz-globalSource").value.trim(),
     });
+    const res = await App().SaveConfig(next);
+    if (!res.success) {
+      appendLog("err", res.message);
+      return;
+    }
+    await refreshAll();
+    await refreshInstallWizard(false);
+    setWizardStep(2);
+  });
+
+  document.getElementById("btn-wiz-create-vhdx").addEventListener("click", async () => {
+    if (!confirm("将新建一个独立的动态 ReFS Dev Drive 虚拟磁盘（绝不触碰物理分区），确定继续？")) return;
+    const res = await runOp(() => App().CreateVHDX());
+    await refreshInstallWizard(false);
+    if (res && res.success && wizardState && wizardState.vhdxReady) setWizardStep(3);
+  });
+  document.getElementById("btn-wiz-mount-vhdx").addEventListener("click", async () => {
+    const res = await runOp(() => App().MountVHDX());
+    await refreshInstallWizard(false);
+    if (res && res.success && wizardState && wizardState.vhdxReady) setWizardStep(3);
+  });
+  document.getElementById("btn-wiz-test-clone").addEventListener("click", async () => {
+    const res = await runOp(() => App().TestBlockClone());
+    const box = document.getElementById("wiz-clone-result");
+    if (res) {
+      box.classList.remove("hidden");
+      box.textContent = (res.success ? "自检通过：" : "自检失败：") + res.message;
+    }
+    await refreshInstallWizard(false);
+  });
+  document.getElementById("btn-wiz-migrate").addEventListener("click", async () => {
+    if (!confirm("将把国服与国际服源目录迁移到 ReFS 虚拟盘并执行全量 SHA256 校验（原源目录保持不变），确定开始？")) return;
+    const res = await runOp(() => App().MigrateDualVersions());
+    await refreshInstallWizard(false);
+    if (res && res.success && wizardState && wizardState.dualMigrated) setWizardStep(4);
+  });
+  document.getElementById("btn-wiz-copy-active").addEventListener("click", async () => {
+    const txt = document.getElementById("wiz-active-dir-code").textContent;
+    try {
+      await navigator.clipboard.writeText(txt);
+      showToast("ok", "已复制活动目录路径：" + txt);
+    } catch {}
+  });
+  document.getElementById("btn-wiz-launch-bnet").addEventListener("click", async () => {
+    const res = await App().LaunchBattleNet();
+    if (!res.success) appendLog("err", res.message);
+  });
+  document.getElementById("btn-wiz-shortcuts").addEventListener("click", async () => {
+    await runOp(() => App().CreateDesktopShortcuts());
+    await refreshInstallWizard(false);
+  });
+  document.getElementById("btn-wiz-go-switch").addEventListener("click", () => switchTab("switch"));
+
+  // Uninstall Wizard events
+  document.getElementById("btn-uninst-refresh").addEventListener("click", refreshUninstallPreview);
+  document.getElementById("btn-uninst-close-bnet").addEventListener("click", async () => {
+    await runOp(() => App().CloseBattleNet());
+    await refreshUninstallPreview();
+  });
+
+  const applyUninstPreset = (s, d, del, sn, cf) => {
+    document.getElementById("uninst-shortcuts").checked = s;
+    document.getElementById("uninst-dismount").checked = d;
+    document.getElementById("uninst-delete-vhdx").checked = del;
+    document.getElementById("uninst-snapshots").checked = sn;
+    document.getElementById("uninst-config").checked = cf;
+    document.getElementById("uninst-confirm-danger").checked = false;
+    updateUninstallBtnState();
+  };
+  document.getElementById("btn-preset-light").addEventListener("click", () => applyUninstPreset(true, false, false, false, true));
+  document.getElementById("btn-preset-dismount").addEventListener("click", () => applyUninstPreset(true, true, false, false, false));
+  document.getElementById("btn-preset-full").addEventListener("click", () => applyUninstPreset(true, true, true, true, true));
+
+  document.getElementById("uninst-delete-vhdx").addEventListener("change", (e) => {
+    if (e.target.checked) {
+      document.getElementById("uninst-dismount").checked = true;
+      document.getElementById("uninst-confirm-danger").checked = false;
+    }
+    updateUninstallBtnState();
+  });
+  document.getElementById("uninst-dismount").addEventListener("change", (e) => {
+    if (!e.target.checked && document.getElementById("uninst-delete-vhdx").checked) {
+      document.getElementById("uninst-delete-vhdx").checked = false;
+      document.getElementById("uninst-confirm-danger").checked = false;
+    }
+    updateUninstallBtnState();
+  });
+  ["uninst-shortcuts", "uninst-snapshots", "uninst-config", "uninst-confirm-danger"].forEach(id => {
+    document.getElementById(id).addEventListener("change", updateUninstallBtnState);
+  });
+
+  document.getElementById("btn-run-uninstall").addEventListener("click", async () => {
+    const opts = {
+      removeShortcuts: document.getElementById("uninst-shortcuts").checked,
+      dismountVHDX: document.getElementById("uninst-dismount").checked,
+      deleteVHDX: document.getElementById("uninst-delete-vhdx").checked,
+      removeSnapshots: document.getElementById("uninst-snapshots").checked,
+      removeConfig: document.getElementById("uninst-config").checked,
+    };
+    const summary = [];
+    if (opts.removeShortcuts) summary.push("• 删除桌面快捷方式");
+    if (opts.dismountVHDX) summary.push("• 安全卸载 ReFS 虚拟磁盘");
+    if (opts.deleteVHDX) summary.push("• 永久删除 Overwatch-ReFS.vhdx（不可撤销！）");
+    if (opts.removeSnapshots) summary.push("• 删除本地 UnifiedAuth 快照");
+    if (opts.removeConfig) summary.push("• 删除本地配置与账号本");
+    if (!confirm("即将执行以下卸载/清理操作：\n\n" + summary.join("\n") + "\n\n确定继续吗？")) return;
+
+    const res = await runOp(() => App().RunUninstall(opts));
+    const card = document.getElementById("uninst-result-card");
+    const pill = document.getElementById("uninst-result-pill");
+    const body = document.getElementById("uninst-result-body");
+    card.classList.remove("hidden");
+    pill.textContent = res && res.success ? "已完成" : "存在失败项";
+    pill.className = "pill " + (res && res.success ? "pill-cn" : "pill-muted");
+
+    let html = `<div><strong>${escapeHtml(res ? res.message : "未知结果")}</strong></div>`;
+    if (res && res.removedItems && res.removedItems.length > 0) {
+      html += `<div style="margin-top:8px;color:var(--ok);">已处理：</div><ul class="uninst-list">${res.removedItems.map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`;
+    }
+    if (res && res.skippedItems && res.skippedItems.length > 0) {
+      html += `<div style="margin-top:6px;">已跳过：</div><ul class="uninst-list">${res.skippedItems.map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`;
+    }
+    if (res && res.errors && res.errors.length > 0) {
+      html += `<div style="margin-top:6px;color:var(--err);">错误：</div><ul class="uninst-list">${res.errors.map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`;
+    }
+    if (uninstallPreview && uninstallPreview.executablePath) {
+      html += `<div style="margin-top:8px;">如需彻底移除本程序，关闭窗口后手动删除可执行文件即可：<br/><code>${escapeHtml(uninstallPreview.executablePath)}</code></div>`;
+    }
+    body.innerHTML = html;
+    document.getElementById("uninst-confirm-danger").checked = false;
+    await refreshUninstallPreview();
   });
 
   // Debug toggle in Settings & detached console controls
@@ -439,6 +916,30 @@ function setupEvents() {
 
   document.getElementById("btn-refresh").addEventListener("click", refreshAll);
   document.getElementById("btn-save-cur-snap").addEventListener("click", () => runOp(() => App().SaveCurrentSnapshot()));
+  document.getElementById("btn-force-kill-game").addEventListener("click", async () => {
+    try {
+      const gps = await App().GetGameProcessStatus();
+      if (!gps.overwatchRunning && !gps.neacLoaderRunning) {
+        showToast("info", "当前未检测到运行中的游戏（Overwatch.exe）或 NeacLoader.exe 进程");
+        return;
+      }
+      if (gps.neacLoaderRunning && !gps.overwatchRunning) {
+        await executeForceKillGame();
+        return;
+      }
+      showGameKillModal(
+        "confirm",
+        "确认强制关闭游戏",
+        "检测到《守望先锋》（<code>Overwatch.exe</code>）正在运行，强制关闭将立即结束游戏及相关加载进程，未保存的设置或对局进度可能丢失，是否继续？",
+        "取消",
+        "强制关闭游戏"
+      );
+    } catch (e) {
+      appendLog("err", "检测游戏进程失败：" + e);
+    }
+  });
+  document.getElementById("btn-kill-modal-cancel").addEventListener("click", hideGameKillModal);
+  document.getElementById("btn-kill-modal-confirm").addEventListener("click", executeForceKillGame);
 
   // Quick CN / Global switch
   document.getElementById("btn-switch-cn").addEventListener("click", () => {
@@ -597,6 +1098,23 @@ async function init() {
       setButtonsBusy(false);
       await refreshAll();
     });
+    window.runtime.EventsOn("app:game-launch-stalled", (payload) => {
+      const sec = (payload && payload.elapsedSeconds) ? payload.elapsedSeconds : 30;
+      showGameKillModal(
+        "stall",
+        "检测到游戏可能未启动成功",
+        `后台进程 <code>NeacLoader.exe</code> 已运行 ${escapeHtml(sec)} 秒，但仍未检测到《守望先锋》（<code>Overwatch.exe</code>）启动。<br/>可能是国服管理员权限授权失败导致战网卡在“正在游戏中”，是否强制关闭游戏？`,
+        "暂不关闭",
+        "强制关闭游戏"
+      );
+      refreshAll();
+    });
+    window.runtime.EventsOn("app:game-launch-stalled-cleared", () => {
+      if (killModalMode === "stall") {
+        hideGameKillModal();
+      }
+      refreshAll();
+    });
   }
   await refreshAll();
   setDebugMode(!!(currentCfg && currentCfg.debugMode), false);
@@ -633,6 +1151,11 @@ async function init() {
       setDebugMode(true, false);
     }
     return;
+  }
+
+  // Normal interactive mode: show setup guide banner if ReFS is not deployed yet
+  if (!setupBannerDismissed && currentStatus && !currentStatus.vhdxExists && !currentStatus.volume.ready) {
+    document.getElementById("setup-banner").classList.remove("hidden");
   }
 
   // Normal interactive mode: if new synchronized Major.Minor season detected and idle, auto-run block-clone dedup once

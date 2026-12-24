@@ -15,6 +15,17 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+var (
+	getVolumeInfoFn         = winapi.GetVolumeInfo
+	listMatchingProcessesFn = winapi.ListMatchingProcesses
+	runHiddenCommandFn      = winapi.RunHiddenCommand
+	runElevatedPowerShellFn = winapi.RunElevatedPowerShell
+	waitUntilIdleFn         = winapi.WaitUntilIdle
+	activeDirFn             = func(cfg config.Config) string { return cfg.ActiveDir() }
+	cnDirFn                 = func(cfg config.Config) string { return cfg.CNDir() }
+	globalDirFn             = func(cfg config.Config) string { return cfg.GlobalDir() }
+)
+
 // FolderStatus represents the state of one Overwatch directory on the ReFS drive.
 type FolderStatus struct {
 	Path    string `json:"path"`
@@ -101,7 +112,7 @@ func CheckProductDB(activeDir string) ProductDBStatus {
 
 // AssertReFSVolume validates that the configured drive is ready, ReFS, and has the expected label.
 func AssertReFSVolume(cfg config.Config) (winapi.VolumeInfo, error) {
-	vol := winapi.GetVolumeInfo(cfg.DriveRoot())
+	vol := getVolumeInfoFn(cfg.DriveRoot())
 	if !vol.Ready {
 		return vol, fmt.Errorf("ReFS 虚拟盘 %s 未挂载", cfg.DriveRoot())
 	}

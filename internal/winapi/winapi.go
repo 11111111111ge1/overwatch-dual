@@ -288,12 +288,142 @@ func RunHiddenCommand(exe string, args ...string) (string, int, error) {
 	return string(out), exitCode, nil
 }
 
+// RunElevatedCommand runs an arbitrary executable with UAC RunAs and waits for exit code.
+func RunElevatedCommand(exePath string, args []string, hidden bool) (int, error) {
+	params := strings.Join(args, " ")
+
+	verbPtr, _ := windows.UTF16PtrFromString("runas")
+	filePtr, _ := windows.UTF16PtrFromString(exePath)
+	paramPtr, _ := windows.UTF16PtrFromString(params)
+	dirPtr, _ := windows.UTF16PtrFromString(filepath.Dir(exePath))
+
+	show := int32(swShowNormal)
+	if hidden {
+		show = swHide
+	}
+	sei := shellExecuteInfo{
+		cbSize:       uint32(unsafe.Sizeof(shellExecuteInfo{})),
+		fMask:        seeMaskNoCloseProc,
+		lpVerb:       verbPtr,
+		lpFile:       filePtr,
+		lpParameters: paramPtr,
+		lpDirectory:  dirPtr,
+		nShow:        show,
+	}
+	r, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+	if r == 0 {
+		return -1, fmt.Errorf("UAC 提权请求被取消或启动失败: %v", callErr)
+	}
+	defer windows.CloseHandle(sei.hProcess)
+	_, _ = windows.WaitForSingleObject(sei.hProcess, windows.INFINITE)
+	var exitCode uint32
+	if err := windows.GetExitCodeProcess(sei.hProcess, &exitCode); err != nil {
+		return -1, err
+	}
+	return int(exitCode), nil
+}
+
+// GetProcessCreationTime returns the creation timestamp of a running process by PID.
+func GetProcessCreationTime(pid uint32) (time.Time, error) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer windows.CloseHandle(h)
+
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
+		return time.Time{}, err
+	}
+	return time.Unix(0, creation.Nanoseconds()), nil
+}
+
+// ForceKillProcesses forcefully terminates all processes matching the given executable names.
+// It tries standard Win32 TerminateProcess first; if any process remains alive (e.g. running elevated),
+// it falls back to elevated taskkill /F /T via UAC.
+func ForceKillProcesses(names []string, logFn func(string)) (killed []string, stillAlive []string, err error) {
+	initial, err := ListMatchingProcesses(names)
+	if err != nil {
+		return nil, nil, fmt.Errorf("枚举进程失败: %w", err)
+	}
+	if len(initial) == 0 {
+		return nil, nil, nil
+	}
+
+	initialNames := map[string]bool{}
+	for _, p := range initial {
+		initialNames[p.Name] = true
+		h, openErr := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, p.PID)
+		if openErr != nil {
+			continue
+		}
+		termErr := windows.TerminateProcess(h, 1)
+		if termErr == nil {
+			_, _ = windows.WaitForSingleObject(h, 2000)
+		}
+		_ = windows.CloseHandle(h)
+	}
+
+	time.Sleep(250 * time.Millisecond)
+	remaining, _ := ListMatchingProcesses(names)
+	if len(remaining) > 0 {
+		seenRem := map[string]bool{}
+		var taskkillArgs []string
+		taskkillArgs = append(taskkillArgs, "/F", "/T")
+		for _, p := range remaining {
+			low := strings.ToLower(p.Name)
+			if !seenRem[low] {
+				seenRem[low] = true
+				taskkillArgs = append(taskkillArgs, "/IM", p.Name)
+			}
+		}
+		if logFn != nil {
+			logFn("部分目标进程需要管理员权限才能结束，正在请求 UAC 提权执行强制关闭…")
+		}
+		sysDir, sysErr := windows.GetSystemDirectory()
+		taskkillExe := `C:\Windows\System32\taskkill.exe`
+		if sysErr == nil && sysDir != "" {
+			taskkillExe = filepath.Join(sysDir, "taskkill.exe")
+		}
+		_, elevErr := RunElevatedCommand(taskkillExe, taskkillArgs, true)
+		time.Sleep(350 * time.Millisecond)
+		remaining, _ = ListMatchingProcesses(names)
+		if len(remaining) > 0 && elevErr != nil {
+			err = elevErr
+		}
+	}
+
+	aliveSet := map[string]bool{}
+	for _, p := range remaining {
+		if !aliveSet[p.Name] {
+			aliveSet[p.Name] = true
+			stillAlive = append(stillAlive, p.Name)
+		}
+	}
+	for name := range initialNames {
+		if !aliveSet[name] {
+			killed = append(killed, name)
+		}
+	}
+	return killed, stillAlive, err
+}
+
 // WaitUntilIdle gracefully closes Battle.net (if autoClose) and waits for Battle.net/Launcher/Agent to exit.
 // Never force-kills Overwatch.exe.
 func WaitUntilIdle(autoClose bool, timeout time.Duration, logFn func(string)) error {
-	ow, _ := ListMatchingProcesses([]string{"Overwatch.exe"})
+	ow, _ := ListMatchingProcesses([]string{"Overwatch.exe", "NeacLoader.exe"})
 	if len(ow) > 0 {
-		return fmt.Errorf("检测到《守望先锋》正在运行，请先退出游戏后再切换")
+		hasOW := false
+		for _, p := range ow {
+			if strings.EqualFold(p.Name, "Overwatch.exe") {
+				hasOW = true
+				break
+			}
+		}
+		if hasOW {
+			return fmt.Errorf("检测到《守望先锋》正在运行，请先退出游戏后再切换")
+		}
+		return fmt.Errorf("检测到 NeacLoader.exe 仍在后台运行（可能因授权失败卡在“正在游戏中”），请先点击侧边栏「强制关闭游戏」后再切换")
 	}
 
 	targetNames := []string{"Battle.net.exe", "Battle.net Launcher.exe", "Agent.exe", "Overwatch.exe"}

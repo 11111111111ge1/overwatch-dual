@@ -58,7 +58,7 @@ func locateCNAndGlobalDirs(cfg config.Config) (cnDir string, cnSt FolderStatus, 
 	if _, err := AssertReFSVolume(cfg); err != nil {
 		return "", FolderStatus{}, "", FolderStatus{}, err
 	}
-	candidates := []string{cfg.ActiveDir(), cfg.CNDir(), cfg.GlobalDir()}
+	candidates := []string{activeDirFn(cfg), cnDirFn(cfg), globalDirFn(cfg)}
 	for _, p := range candidates {
 		st := ReadBuildInfo(p)
 		if !st.Exists || st.Error != "" {

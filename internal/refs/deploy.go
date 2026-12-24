@@ -35,7 +35,7 @@ type PreflightReport struct {
 // RunPreflight inspects Windows Dev Drive support, VHDX, sources, launcher, and disk space.
 func RunPreflight(cfg config.Config) PreflightReport {
 	rep := PreflightReport{}
-	out, _, err := winapi.RunHiddenCommand(
+	out, _, err := runHiddenCommandFn(
 		"powershell.exe", "-NoProfile", "-Command",
 		`$v=[System.Environment]::OSVersion.Version.ToString(); $dd=(Get-Command Format-Volume).Parameters.ContainsKey('DevDrive'); Write-Output "$v|$dd"`,
 	)
@@ -54,21 +54,21 @@ func RunPreflight(cfg config.Config) PreflightReport {
 		rep.VHDXSizeBytes = fi.Size()
 	}
 
-	vol := winapi.GetVolumeInfo(cfg.DriveRoot())
+	vol := getVolumeInfoFn(cfg.DriveRoot())
 	rep.DriveReady = vol.Ready
 	rep.DriveFileSystem = vol.FileSystem
 	rep.DriveLabel = vol.VolumeLabel
 	rep.DriveFreeBytes = vol.FreeBytes
 
 	if len(cfg.RuntimeDir) >= 3 {
-		hostVol := winapi.GetVolumeInfo(cfg.RuntimeDir[:3])
+		hostVol := getVolumeInfoFn(cfg.RuntimeDir[:3])
 		rep.HostFreeBytes = hostVol.FreeBytes
 	}
 
 	if fi, err := os.Stat(cfg.Launcher); err == nil && !fi.IsDir() {
 		rep.LauncherExists = true
 	}
-	rep.ProductDBOk = CheckProductDB(cfg.ActiveDir()).Registered
+	rep.ProductDBOk = CheckProductDB(activeDirFn(cfg)).Registered
 	rep.CNSourceStatus = ReadBuildInfo(cfg.CNSource)
 	rep.GlobalSourceStatus = ReadBuildInfo(cfg.GlobalSource)
 	return rep
