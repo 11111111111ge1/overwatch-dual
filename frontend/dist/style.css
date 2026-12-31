@@ -477,6 +477,10 @@ html, body {
   border-color: var(--bnet-blue-hover);
 }
 .hero-title {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   font-size: 14px;
   font-weight: 700;
   color: #fff;
@@ -1744,26 +1748,27 @@ input.input-masked {
 }
 
 /* UAC SHIELD ICON & ELEVATED WARNING BANNER */
+.svg-sprite {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
 .uac-shield-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  display: inline-block;
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.35));
+}
+.btn-xs .uac-shield-icon {
   width: 13px;
   height: 13px;
-  flex-shrink: 0;
-  vertical-align: -2px;
-}
-.btn .uac-shield-icon {
-  margin-right: 4px;
 }
 .elevated-banner {
   color: #f3c86b;
   border-bottom-color: rgba(224, 168, 46, 0.25);
-}
-.wiz5-finish-checks {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.wiz5-finish-checks .wiz5-shortcut-check {
-  margin-top: 0;
 }
 
 /* UPDATE MODAL */

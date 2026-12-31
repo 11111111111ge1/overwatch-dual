@@ -98,6 +98,21 @@ func parseScheduledTaskXML(raw []byte) (scheduledTaskXML, bool) {
 	return doc, true
 }
 
+// UpdateTargetExe leaves a standalone (pre-install) build in place. After installation
+// the updater must service the same copy used by shortcuts and the scheduled task.
+func UpdateTargetExe(cfg config.Config) (string, error) {
+	cur, err := currentExePathFn()
+	if err != nil {
+		return "", err
+	}
+	if DetectedStorageMode(cfg) == "" {
+		if _, err := os.Lstat(filepath.Join(cfg.RuntimeDir, filepath.Base(cur))); os.IsNotExist(err) {
+			return cur, nil
+		}
+	}
+	return EnsureExeInRuntimeDir(cfg, nil)
+}
+
 // GetAutoMountStatus inspects the Windows Scheduled Task via native schtasks.exe without requiring admin privileges.
 func GetAutoMountStatus(configPath string) AutoMountStatus {
 	curExe, _ := currentExePathFn()
@@ -106,6 +121,13 @@ func GetAutoMountStatus(configPath string) AutoMountStatus {
 		cleanCfg = config.DefaultConfigPath()
 	}
 	cleanCfg = filepath.Clean(cleanCfg)
+	// Checking task status must never create or modify an installation.
+	missingExe := false
+	if cfg, err := config.LoadFromPath(cleanCfg); err == nil && curExe != "" {
+		curExe = filepath.Join(cfg.RuntimeDir, filepath.Base(curExe))
+		fi, err := os.Lstat(curExe)
+		missingExe = err != nil || !fi.Mode().IsRegular()
+	}
 
 	st := AutoMountStatus{
 		TaskName:       AutoMountTaskName,
@@ -136,7 +158,7 @@ func GetAutoMountStatus(configPath string) AutoMountStatus {
 		st.ConfigPath = extractConfigArg(doc.Actions.Exec[0].Arguments)
 	}
 
-	if curExe != "" && st.ExePath != "" {
+	if !missingExe && curExe != "" && st.ExePath != "" {
 		st.ExeMatches = strings.EqualFold(filepath.Clean(curExe), filepath.Clean(st.ExePath))
 	}
 	if cleanCfg != "" && st.ConfigPath != "" {
@@ -151,9 +173,9 @@ func EnableAutoMountTask(cfg config.Config, configPath string, logFn func(string
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	exePath, err := currentExePathFn()
-	if err != nil || strings.TrimSpace(exePath) == "" {
-		return fmt.Errorf("无法获取当前程序路径: %w", err)
+	exePath, err := EnsureExeInRuntimeDir(cfg, logFn)
+	if err != nil {
+		return fmt.Errorf("无法准备开机挂载程序：%w", err)
 	}
 	cleanCfg := strings.TrimSpace(configPath)
 	if cleanCfg == "" {
@@ -188,7 +210,7 @@ exit 0
 `, escapePS(AutoMountTaskName), escapePS(exePath), escapePS(taskArgs), escapePS(workDir))
 
 	tmpScript := filepath.Join(os.TempDir(), fmt.Sprintf("ow-automount-enable-%d.ps1", time.Now().UnixNano()))
-	if err := os.WriteFile(tmpScript, []byte(script), 0o600); err != nil {
+	if err := writePSScript(tmpScript, script); err != nil {
 		return err
 	}
 	defer os.Remove(tmpScript)
@@ -221,7 +243,7 @@ exit 0
 `, escapePS(AutoMountTaskName))
 
 	tmpScript := filepath.Join(os.TempDir(), fmt.Sprintf("ow-automount-disable-%d.ps1", time.Now().UnixNano()))
-	if err := os.WriteFile(tmpScript, []byte(script), 0o600); err != nil {
+	if err := writePSScript(tmpScript, script); err != nil {
 		return err
 	}
 	defer os.Remove(tmpScript)

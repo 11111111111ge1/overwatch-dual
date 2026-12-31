@@ -145,7 +145,7 @@ func TestCreateVHDXAutoFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("TestBlockClone failure in auto mode replaces empty ReFS VHDX with Diff Base VHDX", func(t *testing.T) {
+	t.Run("Only fresh empty ReFS volumes may fall back, preserving the original", func(t *testing.T) {
 		base := t.TempDir()
 		cfg := config.DefaultConfig()
 		cfg.RuntimeDir = filepath.Join(base, "clone-fallback")
@@ -177,24 +177,92 @@ func TestCreateVHDXAutoFallback(t *testing.T) {
 			}
 			return "", 0, nil
 		}
+		mounted := true
+		getVolumeInfoFn = func(path string) winapi.VolumeInfo {
+			return winapi.VolumeInfo{Ready: mounted, MountPath: path, FileSystem: volFS, VolumeLabel: cfg.VolumeLabel, FreeBytes: freeBytes}
+		}
+		getHostVolumeInfoFn = func(string) winapi.VolumeInfo { return winapi.VolumeInfo{Ready: true, FileSystem: "NTFS"} }
+		calls := 0
+		runElevatedPowerShellFn = func(scriptPath string, args []string, hidden bool) (int, error) {
+			calls++
+			if calls == 1 {
+				mounted = false
+				return 0, nil
+			}
+			_ = os.WriteFile(cfg.BaseVHDXPath(), []byte("base-ntfs"), 0o600)
+			mounted = true
+			volFS = "NTFS"
+			return 0, nil
+		}
+		if _, err := TestBlockClone(cfg, func(string) {}); err == nil || calls != 0 {
+			t.Fatal("standalone test must never replace an existing image")
+		}
+		p := filepath.Join(cfg.MountDir, "unrelated.txt")
+		if err := os.WriteFile(p, []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := fallbackReFSToDiffVHDX(cfg, func(string) {}); err == nil || calls != 0 {
+			t.Fatal("must not touch nonempty mount")
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		summary, err := testBlockCloneLocked(cfg, true, func(string) {})
+		if err != nil || calls != 2 || DetectedStorageMode(cfg) != config.StorageModeDiff || !strings.Contains(summary, "差分 VHDX") {
+			t.Fatalf("fresh fallback: %v %d %s", err, calls, summary)
+		}
+		backups, _ := filepath.Glob(cfg.VHDXPath() + ".preserved-*")
+		if len(backups) != 1 {
+			t.Fatal("expected preserved disk")
+		}
+		data, err := os.ReadFile(backups[0])
+		if err != nil || string(data) != "refs-vhdx" {
+			t.Fatalf("backup: %q, %v", data, err)
+		}
+	})
+
+	t.Run("TestBlockClone negative delta (background trim freed space) passes without fallback", func(t *testing.T) {
+		base := t.TempDir()
+		cfg := config.DefaultConfig()
+		cfg.RuntimeDir = filepath.Join(base, "clone-neg-delta")
+		cfg.MountDir = filepath.Join(cfg.RuntimeDir, "Mount")
+		cfg.StorageMode = config.StorageModeAuto
+		_ = os.MkdirAll(cfg.MountDir, 0o755)
+		_ = os.WriteFile(cfg.VHDXPath(), []byte("refs-vhdx"), 0o600)
+
+		waitUntilIdleFn = func(bool, time.Duration, func(string)) error { return nil }
+		freeBytes := uint64(100 << 30)
+		getVolumeInfoFn = func(path string) winapi.VolumeInfo {
+			return winapi.VolumeInfo{Ready: true, MountPath: path, FileSystem: "ReFS", VolumeLabel: cfg.VolumeLabel, FreeBytes: freeBytes}
+		}
+		// Simulate robocopy block-cloning while ReFS background trim increases freeBytes by 2 MiB (delta = -2 MiB)
+		runHiddenCommandFn = func(exe string, args ...string) (string, int, error) {
+			if strings.EqualFold(exe, "robocopy.exe") && len(args) >= 2 {
+				src := filepath.Join(args[0], "test.bin")
+				dst := filepath.Join(args[1], "test.bin")
+				if err := copyFile(src, dst); err != nil {
+					return "", 16, err
+				}
+				freeBytes += 2 << 20
+				return "", 1, nil
+			}
+			return "", 0, nil
+		}
 		fallbackInvoked := false
 		runElevatedPowerShellFn = func(scriptPath string, args []string, hidden bool) (int, error) {
 			fallbackInvoked = true
-			_ = os.Remove(cfg.VHDXPath())
-			_ = os.WriteFile(cfg.BaseVHDXPath(), []byte("base-ntfs"), 0o600)
-			volFS = "NTFS"
 			return 0, nil
 		}
 
 		summary, err := TestBlockClone(cfg, func(string) {})
 		if err != nil {
-			t.Fatalf("expected TestBlockClone to auto-fallback cleanly, got err=%v", err)
+			t.Fatalf("expected negative delta to pass TestBlockClone, got err=%v", err)
 		}
-		if !fallbackInvoked || DetectedStorageMode(cfg) != config.StorageModeDiff {
-			t.Fatalf("expected fallback to diff mode, invoked=%v detected=%q", fallbackInvoked, DetectedStorageMode(cfg))
+		if fallbackInvoked || DetectedStorageMode(cfg) != config.StorageModeReFS {
+			t.Fatalf("negative delta must NOT trigger diff fallback: invoked=%v mode=%q", fallbackInvoked, DetectedStorageMode(cfg))
 		}
-		if !strings.Contains(summary, "差分 VHDX") {
-			t.Fatalf("expected summary mentioning fallback to diff VHDX, got: %s", summary)
+		if !strings.Contains(summary, "写时复制隔离通过") {
+			t.Fatalf("unexpected summary: %s", summary)
 		}
 	})
 }
@@ -264,10 +332,12 @@ func TestMountDiffVHDXGuardsAndSwitchAccount(t *testing.T) {
 	cfg.MountDir = mountDir
 	cfg.Launcher = launcherPath
 
-	_ = os.WriteFile(cfg.BaseVHDXPath(), []byte("base"), 0o600)
-	_ = os.WriteFile(cfg.CNVHDXPath(), []byte("cn"), 0o600)
-	_ = os.WriteFile(cfg.GlobalVHDXPath(), []byte("gl"), 0o600)
-	_ = os.WriteFile(cfg.DiffStatePath(), []byte(`{"migratedAt":"2026-12-24T00:00:00Z"}`), 0o600)
+	writeVHDXHeaderFixture(t, cfg.BaseVHDXPath())
+	writeVHDXHeaderFixture(t, cfg.CNVHDXPath())
+	writeVHDXHeaderFixture(t, cfg.GlobalVHDXPath())
+	if err := writeMigrationRecord(cfg, cfg.DiffStatePath(), true); err != nil {
+		t.Fatal(err)
+	}
 
 	getHostVolumeInfoFn = func(path string) winapi.VolumeInfo {
 		return winapi.VolumeInfo{Ready: true, FileSystem: "NTFS"}
@@ -283,7 +353,7 @@ func TestMountDiffVHDXGuardsAndSwitchAccount(t *testing.T) {
 	writeBuildInfo(t, activeDir, "cn", "2.26.0.1.156318N")
 	dbDir := filepath.Join(progData, "Battle.net", "Agent")
 	_ = os.MkdirAll(dbDir, 0o755)
-	_ = os.WriteFile(filepath.Join(dbDir, "product.db"), []byte("x\x00"+activeDir+"\x00"), 0o600)
+	_ = os.WriteFile(filepath.Join(dbDir, "product.db"), productRecord("pro", activeDir), 0o600)
 
 	getVolumeInfoFn = func(path string) winapi.VolumeInfo {
 		return winapi.VolumeInfo{Ready: true, MountPath: path, FileSystem: "NTFS", VolumeLabel: cfg.VolumeLabel}
@@ -298,6 +368,9 @@ func TestMountDiffVHDXGuardsAndSwitchAccount(t *testing.T) {
 		raw, _ := os.ReadFile(scriptPath)
 		lastScript = string(raw)
 		// Simulate mounting Global child VHDX
+		mountedImagesFn = func(config.Config, winapi.VolumeInfo) (mountedImages, error) {
+			return mountedImages{leaf: cfg.GlobalVHDXPath(), parent: cfg.BaseVHDXPath()}, nil
+		}
 		writeBuildInfo(t, activeDir, "kr", "2.26.0.1.156318")
 		return 0, nil
 	}
@@ -372,7 +445,7 @@ func TestDiffWizardProgressionAndUninstallReadOnlyBase(t *testing.T) {
 	}
 
 	// Step 2 done: Base VHDX created & mounted -> RecommendedStep == 3
-	_ = os.WriteFile(cfg.BaseVHDXPath(), []byte("base-data"), 0o600)
+	writeVHDXHeaderFixture(t, cfg.BaseVHDXPath())
 	mounted = true
 	st = GetInstallWizardState(cfg)
 	if !st.VHDXReady || st.DualMigrated || st.RecommendedStep != 3 {
@@ -381,9 +454,14 @@ func TestDiffWizardProgressionAndUninstallReadOnlyBase(t *testing.T) {
 
 	// Step 3 done: Base (Read-Only!) + CN + Global + diff-state.json -> RecommendedStep == 4
 	_ = os.Chmod(cfg.BaseVHDXPath(), 0o444)
-	_ = os.WriteFile(cfg.CNVHDXPath(), []byte("cn-diff"), 0o600)
-	_ = os.WriteFile(cfg.GlobalVHDXPath(), []byte("gl-diff"), 0o600)
-	_ = os.WriteFile(cfg.DiffStatePath(), []byte(`{"migratedAt":"2026-12-24T00:00:00Z"}`), 0o600)
+	writeVHDXHeaderFixture(t, cfg.CNVHDXPath())
+	writeVHDXHeaderFixture(t, cfg.GlobalVHDXPath())
+	if err := writeMigrationRecord(cfg, cfg.DiffStatePath(), true); err != nil {
+		t.Fatal(err)
+	}
+	mountedImagesFn = func(config.Config, winapi.VolumeInfo) (mountedImages, error) {
+		return mountedImages{leaf: cfg.GlobalVHDXPath(), parent: cfg.BaseVHDXPath()}, nil
+	}
 	writeBuildInfo(t, activeDir, "kr", "2.26.0.1.156318")
 	st = GetInstallWizardState(cfg)
 	if !st.DualMigrated || st.RecommendedStep != 4 {
@@ -399,7 +477,7 @@ func TestDiffWizardProgressionAndUninstallReadOnlyBase(t *testing.T) {
 	// Step 4 & 5 done -> AllDone == true
 	dbDir := filepath.Join(progData, "Battle.net", "Agent")
 	_ = os.MkdirAll(dbDir, 0o755)
-	_ = os.WriteFile(filepath.Join(dbDir, "product.db"), []byte("x\x00"+activeDir+"\x00"), 0o600)
+	_ = os.WriteFile(filepath.Join(dbDir, "product.db"), productRecord("pro", activeDir), 0o600)
 	desktop := filepath.Join(userProfile, "Desktop")
 	_ = os.WriteFile(filepath.Join(desktop, "守望先锋-国服（差分VHDX）.lnk"), []byte("lnk"), 0o600)
 	_ = os.WriteFile(filepath.Join(desktop, "守望先锋-国际服（差分VHDX）.lnk"), []byte("lnk"), 0o600)

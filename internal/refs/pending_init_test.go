@@ -91,6 +91,12 @@ func TestSwitchAccountReFSPendingInitAndPromote(t *testing.T) {
 	if !readPendingInitState(cfg).PendingGlobal {
 		t.Fatalf("expected PendingGlobal to remain true before branch updates to kr")
 	}
+	if err := SwitchAccount(cfg, "", "TW", true, func(string) {}); err != nil {
+		t.Fatalf("repeat pending switch must not look for missing standby folder: %v", err)
+	}
+	if mode := ActiveGameMode(cfg, getVolumeInfoFn(cfg.MountRoot())); mode != "Global" {
+		t.Fatalf("pending global activity was mislabeled %q", mode)
+	}
 
 	// 2. Simulate Battle.net finishing the incremental update on activeDir -> branch becomes "kr"
 	writeBuildInfo(t, cfg.ActiveDir(), "kr", "2.26.0.1.156318")

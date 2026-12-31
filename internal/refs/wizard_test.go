@@ -126,7 +126,7 @@ func TestInstallWizardStepProgression(t *testing.T) {
 	// Step 4 done -> Step 5 recommended (ProductDB registered, shortcuts missing)
 	dbDir := filepath.Join(progData, "Battle.net", "Agent")
 	_ = os.MkdirAll(dbDir, 0o755)
-	_ = os.WriteFile(filepath.Join(dbDir, "product.db"), []byte("x\x00"+activeDir+"\x00"), 0o600)
+	_ = os.WriteFile(filepath.Join(dbDir, "product.db"), productRecord("pro", activeDir), 0o600)
 	st = GetInstallWizardState(cfg)
 	if st.RecommendedStep != 5 || !st.StepsDone[3] || st.StepsDone[4] || st.AllDone {
 		t.Fatalf("expected RecommendedStep=5 (not allDone), got step=%d done=%v allDone=%v", st.RecommendedStep, st.StepsDone, st.AllDone)
@@ -183,7 +183,7 @@ func TestUninstallPreviewAndRunUninstall(t *testing.T) {
 	// Create a snapshot manifest
 	snapDir := battlenet.SnapshotDir(snapRoot, "user@example.com", "CN")
 	_ = os.MkdirAll(snapDir, 0o755)
-	_ = os.WriteFile(filepath.Join(snapDir, "manifest.json"), []byte(`{"account":"user@example.com","region":"CN"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(snapDir, "manifest.json"), []byte(`{"schemaVersion":2,"account":"user@example.com","region":"CN","updatedUtc":"2026-01-01T00:00:00Z"}`), 0o600)
 
 	// Create local config & account book & log
 	if err := config.Save(cfg); err != nil {
@@ -257,7 +257,7 @@ func TestUninstallPreviewAndRunUninstall(t *testing.T) {
 	}
 
 	// 4. Selective uninstall: remove only shortcuts & snapshots; VHDX, config, unmanaged shortcut & sources remain intact
-	res, err = RunUninstall(cfg, UninstallOptions{RemoveShortcuts: true, RemoveSnapshots: true}, func(string) {})
+	res, err = RunUninstall(cfg, UninstallOptions{RemoveShortcuts: true, RemoveSnapshots: true, SnapshotPlan: prev.SnapshotPlan}, func(string) {})
 	if err != nil || !res.Success {
 		t.Fatalf("selective uninstall failed: res=%+v err=%v", res, err)
 	}

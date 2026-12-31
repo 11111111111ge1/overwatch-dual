@@ -50,15 +50,15 @@ func escapePSSingleQuote(s string) string {
 }
 
 var (
-	modUser32               = windows.NewLazySystemDLL("user32.dll")
-	procEnumWindows         = modUser32.NewProc("EnumWindows")
-	procGetWindowThreadPID  = modUser32.NewProc("GetWindowThreadProcessId")
-	procIsWindowVisible     = modUser32.NewProc("IsWindowVisible")
-	procPostMessageW        = modUser32.NewProc("PostMessageW")
-	modShell32              = windows.NewLazySystemDLL("shell32.dll")
-	procShellExecuteExW     = modShell32.NewProc("ShellExecuteExW")
-	modKernel32             = windows.NewLazySystemDLL("kernel32.dll")
-	procCopyFileW           = modKernel32.NewProc("CopyFileW")
+	modUser32              = windows.NewLazySystemDLL("user32.dll")
+	procEnumWindows        = modUser32.NewProc("EnumWindows")
+	procGetWindowThreadPID = modUser32.NewProc("GetWindowThreadProcessId")
+	procIsWindowVisible    = modUser32.NewProc("IsWindowVisible")
+	procPostMessageW       = modUser32.NewProc("PostMessageW")
+	modShell32             = windows.NewLazySystemDLL("shell32.dll")
+	procShellExecuteExW    = modShell32.NewProc("ShellExecuteExW")
+	modKernel32            = windows.NewLazySystemDLL("kernel32.dll")
+	procCopyFileW          = modKernel32.NewProc("CopyFileW")
 )
 
 const (
@@ -161,6 +161,9 @@ func ListMatchingProcesses(names []string) ([]ProcessInfo, error) {
 			out = append(out, ProcessInfo{PID: entry.ProcessID, Name: exe})
 		}
 		if err := windows.Process32Next(snap, &entry); err != nil {
+			if err != windows.ERROR_NO_MORE_FILES {
+				return nil, err
+			}
 			break
 		}
 	}
@@ -284,28 +287,25 @@ func AcquireNamedMutex(name string) (windows.Handle, error) {
 	if err != nil {
 		return 0, err
 	}
+	// The lifetime of the kernel object is the lock. Windows mutex ownership
+	// belongs to an OS thread, which a Go goroutine may leave between calls.
 	h, err := windows.CreateMutex(nil, false, namePtr)
-	if err != nil && err != windows.ERROR_ALREADY_EXISTS {
-		return 0, err
+	if err == windows.ERROR_ALREADY_EXISTS {
+		_ = windows.CloseHandle(h)
+		return 0, fmt.Errorf("该部署已有任务在运行，请稍后重试")
 	}
-	waitRes, err := windows.WaitForSingleObject(h, 0)
-	if err != nil {
-		windows.CloseHandle(h)
-		return 0, err
-	}
-	if waitRes != windows.WAIT_OBJECT_0 && waitRes != uint32(windows.WAIT_ABANDONED) {
-		windows.CloseHandle(h)
-		return 0, fmt.Errorf("另一个切换任务正在运行中，请稍候")
-	}
-	return h, nil
+	return h, err
 }
 
-// ReleaseNamedMutex releases and closes a Windows named mutex.
 func ReleaseNamedMutex(h windows.Handle) {
 	if h != 0 {
-		_ = windows.ReleaseMutex(h)
 		_ = windows.CloseHandle(h)
 	}
+}
+
+// WritePSScript writes UTF-8 with a BOM for Windows PowerShell 5.1.
+func WritePSScript(path, script string) error {
+	return os.WriteFile(path, []byte("\uFEFF"+script), 0o600)
 }
 
 // RunElevatedPowerShell runs a PowerShell script file with administrator privileges (direct when already
@@ -350,11 +350,11 @@ try {
 }
 `, escapePSSingleQuote(errLogPath), escapePSSingleQuote(absScript))
 
-	runTarget := absScript
-	if writeErr := os.WriteFile(wrapPath, []byte(wrapper), 0o600); writeErr == nil {
-		runTarget = wrapPath
-		defer os.Remove(wrapPath)
+	if writeErr := WritePSScript(wrapPath, wrapper); writeErr != nil {
+		return -1, fmt.Errorf("无法创建提权包装脚本: %w", writeErr)
 	}
+	runTarget := wrapPath
+	defer os.Remove(wrapPath)
 	defer os.Remove(errLogPath)
 
 	// Fast path: already elevated (e.g. SYSTEM Scheduled Task or elevated process) — no ShellExecute/UAC needed.
@@ -373,14 +373,15 @@ try {
 			if runErr != nil {
 				return code, runErr
 			}
+			return code, fmt.Errorf("提权脚本执行失败（退出码 %d）", code)
 		}
 		return code, nil
 	}
 
 	var parts []string
-	parts = append(parts, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `"`+runTarget+`"`)
+	parts = append(parts, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", syscall.EscapeArg(runTarget))
 	for _, a := range args {
-		parts = append(parts, a)
+		parts = append(parts, syscall.EscapeArg(a))
 	}
 	params := strings.Join(parts, " ")
 
@@ -407,7 +408,9 @@ try {
 		return -1, classifyShellExecuteErr(callErr)
 	}
 	defer windows.CloseHandle(sei.hProcess)
-	_, _ = windows.WaitForSingleObject(sei.hProcess, windows.INFINITE)
+	if result, err := windows.WaitForSingleObject(sei.hProcess, windows.INFINITE); err != nil || result != windows.WAIT_OBJECT_0 {
+		return -1, fmt.Errorf("等待提权进程失败: %d, %v", result, err)
+	}
 	var exitCode uint32
 	if err := windows.GetExitCodeProcess(sei.hProcess, &exitCode); err != nil {
 		return -1, err
@@ -417,6 +420,7 @@ try {
 		if detail := readElevatedErrorLog(errLogPath); detail != "" {
 			return code, fmt.Errorf("提权脚本执行失败（退出码 %d）：%s", code, detail)
 		}
+		return code, fmt.Errorf("提权脚本执行失败（退出码 %d）", code)
 	}
 	return code, nil
 }
@@ -451,7 +455,11 @@ func RunElevatedCommand(exePath string, args []string, hidden bool) (int, error)
 		_, code, err := RunHiddenCommand(exePath, args...)
 		return code, err
 	}
-	params := strings.Join(args, " ")
+	quotedArgs := make([]string, len(args))
+	for i, arg := range args {
+		quotedArgs[i] = syscall.EscapeArg(arg)
+	}
+	params := strings.Join(quotedArgs, " ")
 
 	verbPtr, _ := windows.UTF16PtrFromString("runas")
 	filePtr, _ := windows.UTF16PtrFromString(exePath)
@@ -476,7 +484,9 @@ func RunElevatedCommand(exePath string, args []string, hidden bool) (int, error)
 		return -1, classifyShellExecuteErr(callErr)
 	}
 	defer windows.CloseHandle(sei.hProcess)
-	_, _ = windows.WaitForSingleObject(sei.hProcess, windows.INFINITE)
+	if result, err := windows.WaitForSingleObject(sei.hProcess, windows.INFINITE); err != nil || result != windows.WAIT_OBJECT_0 {
+		return -1, fmt.Errorf("等待提权进程失败: %d, %v", result, err)
+	}
 	var exitCode uint32
 	if err := windows.GetExitCodeProcess(sei.hProcess, &exitCode); err != nil {
 		return -1, err
@@ -526,7 +536,10 @@ func ForceKillProcesses(names []string, logFn func(string)) (killed []string, st
 	}
 
 	time.Sleep(250 * time.Millisecond)
-	remaining, _ := ListMatchingProcesses(names)
+	remaining, queryErr := ListMatchingProcesses(names)
+	if queryErr != nil {
+		return nil, nil, fmt.Errorf("无法复核目标进程状态: %w", queryErr)
+	}
 	if len(remaining) > 0 {
 		seenRem := map[string]bool{}
 		var taskkillArgs []string
@@ -546,9 +559,15 @@ func ForceKillProcesses(names []string, logFn func(string)) (killed []string, st
 		if sysErr == nil && sysDir != "" {
 			taskkillExe = filepath.Join(sysDir, "taskkill.exe")
 		}
-		_, elevErr := RunElevatedCommand(taskkillExe, taskkillArgs, true)
+		code, elevErr := RunElevatedCommand(taskkillExe, taskkillArgs, true)
+		if elevErr == nil && code != 0 {
+			elevErr = fmt.Errorf("强制关闭进程失败（退出码 %d）", code)
+		}
 		time.Sleep(350 * time.Millisecond)
-		remaining, _ = ListMatchingProcesses(names)
+		remaining, queryErr = ListMatchingProcesses(names)
+		if queryErr != nil {
+			return nil, nil, fmt.Errorf("无法复核提权后的目标进程状态: %w", queryErr)
+		}
 		if len(remaining) > 0 && elevErr != nil {
 			err = elevErr
 		}
@@ -572,7 +591,27 @@ func ForceKillProcesses(names []string, logFn func(string)) (killed []string, st
 // WaitUntilIdle gracefully closes Battle.net (if autoClose) and waits for Battle.net/Launcher/Agent to exit.
 // Never force-kills Overwatch.exe.
 func WaitUntilIdle(autoClose bool, timeout time.Duration, logFn func(string)) error {
-	ow, _ := ListMatchingProcesses([]string{"Overwatch.exe", "NeacLoader.exe"})
+	return waitForIdle(autoClose, timeout, logFn, ListMatchingProcesses)
+}
+
+func waitForIdle(autoClose bool, timeout time.Duration, logFn func(string), list func([]string) ([]ProcessInfo, error)) error {
+	if logFn == nil {
+		logFn = func(string) {}
+	}
+	targetNames := []string{"Battle.net.exe", "Battle.net Launcher.exe", "Agent.exe", "Overwatch.exe", "NeacLoader.exe"}
+	alive, err := list(targetNames)
+	if err != nil {
+		return fmt.Errorf("无法确认游戏和战网进程状态：%w", err)
+	}
+	var ow, bnet []ProcessInfo
+	for _, p := range alive {
+		switch strings.ToLower(p.Name) {
+		case "overwatch.exe", "neacloader.exe":
+			ow = append(ow, p)
+		case "battle.net.exe":
+			bnet = append(bnet, p)
+		}
+	}
 	if len(ow) > 0 {
 		hasOW := false
 		for _, p := range ow {
@@ -587,14 +626,11 @@ func WaitUntilIdle(autoClose bool, timeout time.Duration, logFn func(string)) er
 		return fmt.Errorf("检测到 NeacLoader.exe 仍在后台运行（可能因授权失败卡在“正在游戏中”），请先点击侧边栏「强制关闭游戏」后再切换")
 	}
 
-	targetNames := []string{"Battle.net.exe", "Battle.net Launcher.exe", "Agent.exe", "Overwatch.exe"}
-	alive, _ := ListMatchingProcesses(targetNames)
 	if len(alive) == 0 {
 		return nil
 	}
 
 	if autoClose {
-		bnet, _ := ListMatchingProcesses([]string{"Battle.net.exe"})
 		if len(bnet) > 0 {
 			var pids []uint32
 			for _, p := range bnet {
@@ -614,10 +650,19 @@ func WaitUntilIdle(autoClose bool, timeout time.Duration, logFn func(string)) er
 	deadline := time.Now().Add(timeout)
 	reportedAgentOnly := false
 	for time.Now().Before(deadline) {
-		alive, _ = ListMatchingProcesses(targetNames)
+		alive, err = list(targetNames)
+		if err != nil {
+			return fmt.Errorf("等待退出时无法查询进程：%w", err)
+		}
 		if len(alive) == 0 {
 			time.Sleep(350 * time.Millisecond)
-			return nil
+			alive, err = list(targetNames)
+			if err != nil {
+				return fmt.Errorf("无法复核进程状态：%w", err)
+			}
+			if len(alive) == 0 {
+				return nil
+			}
 		}
 		if !reportedAgentOnly {
 			onlyAgent := true

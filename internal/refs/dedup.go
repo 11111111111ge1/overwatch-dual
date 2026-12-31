@@ -1,6 +1,7 @@
 package refs
 
 import (
+	"crypto/rand"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,7 +10,6 @@ import (
 	"time"
 
 	"overwatch-dual-gui/internal/config"
-	"overwatch-dual-gui/internal/winapi"
 )
 
 var seasonPrefixRe = regexp.MustCompile(`^(\d+)\.(\d+)`)
@@ -43,6 +43,33 @@ type DedupResult struct {
 	SkippedFiles         int    `json:"skippedFiles"`
 }
 
+var probeDedupCopyFn = probeDedupCopy
+
+func probeDedupCopy(cfg config.Config) error {
+	dir, err := os.MkdirTemp(cfg.EffectiveMountDir(), "dedup-probe-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	src := filepath.Join(dir, "probe.bin")
+	buf := make([]byte, 16<<20)
+	if _, err := rand.Read(buf); err != nil {
+		return err
+	}
+	if err := os.WriteFile(src, buf, 0600); err != nil {
+		return err
+	}
+	before := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
+	if err := copyFileReFSFn(src, filepath.Join(dir, "copy.bin")); err != nil {
+		return err
+	}
+	after := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
+	if before == 0 || after == 0 || uint64Diff(before, after) > 4<<20 {
+		return fmt.Errorf("无法确认当前系统的同卷复制能节省空间，未替换游戏文件")
+	}
+	return nil
+}
+
 // ExtractSeasonVersion extracts the leading Major.Minor version prefix, e.g.:
 // "2.26.0.1.156318N" -> "2.26"
 // "2.26.0.1.156318"  -> "2.26"
@@ -58,6 +85,9 @@ func ExtractSeasonVersion(version string) string {
 func locateCNAndGlobalDirs(cfg config.Config) (cnDir string, cnSt FolderStatus, glDir string, glSt FolderStatus, err error) {
 	if _, err := AssertReFSVolume(cfg); err != nil {
 		return "", FolderStatus{}, "", FolderStatus{}, err
+	}
+	if refsLayout(cfg) == "Unknown" {
+		return "", FolderStatus{}, "", FolderStatus{}, fmt.Errorf("未确认完整的 ReFS 双服布局，禁止去重")
 	}
 	candidates := []string{activeDirFn(cfg), cnDirFn(cfg), globalDirFn(cfg)}
 	for _, p := range candidates {
@@ -140,14 +170,12 @@ func DeduplicateIdenticalFiles(cfg config.Config, logFn func(string)) (DedupResu
 		return res, err
 	}
 
-	mutexName := "Local\\OverwatchDualSwitcher-" + cfg.MutexKey()
-	hMutex, err := winapi.AcquireNamedMutex(mutexName)
+	unlock, err := lockDeployment(cfg)
 	if err != nil {
 		return res, err
 	}
-	defer winapi.ReleaseNamedMutex(hMutex)
-
-	if err := winapi.WaitUntilIdle(cfg.AutoCloseBattleNet, 45*time.Second, logFn); err != nil {
+	defer unlock()
+	if err := waitUntilIdleFn(cfg.AutoCloseBattleNet, 45*time.Second, logFn); err != nil {
 		return res, err
 	}
 
@@ -168,7 +196,7 @@ func DeduplicateIdenticalFiles(cfg config.Config, logFn func(string)) (DedupResu
 
 	// Use the currently active folder as reference (dirA) and re-clone identical files in the inactive folder (dirB)
 	dirA, dirB := cnDir, glDir
-	if strings.EqualFold(glDir, cfg.ActiveDir()) {
+	if strings.EqualFold(glDir, activeDirFn(cfg)) {
 		dirA, dirB = glDir, cnDir
 	}
 
@@ -254,9 +282,23 @@ func DeduplicateIdenticalFiles(cfg config.Config, logFn func(string)) (DedupResu
 	logFn(fmt.Sprintf("扫描完成：共 %d 个文件，其中大小一致（≥4 KiB）的候选文件 %d 个，开始 SHA256 比对与块克隆…",
 		res.ScannedFiles, res.SameSizeCandidates))
 
+	// Check the actual CopyFileW path, which may differ from robocopy on
+	// the same OS. Never count a successful copy as physical space saved.
+	if len(candidates) > 0 {
+		if err := probeDedupCopyFn(cfg); err != nil {
+			return res, err
+		}
+	}
 	freeBefore := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
+	nextCheck := time.Now()
 
 	for i, c := range candidates {
+		if !time.Now().Before(nextCheck) {
+			if err := waitUntilIdleFn(false, 0, logFn); err != nil {
+				return res, err
+			}
+			nextCheck = time.Now().Add(2 * time.Second)
+		}
 		hA, err := sha256File(c.pathA)
 		if err != nil {
 			return res, fmt.Errorf("计算哈希失败 (%s): %w", c.rel, err)
@@ -266,9 +308,16 @@ func DeduplicateIdenticalFiles(cfg config.Config, logFn func(string)) (DedupResu
 			return res, fmt.Errorf("计算哈希失败 (%s): %w", c.rel, err)
 		}
 		if hA == hB {
-			tmpPath := c.pathB + ".owdedup.tmp"
-			_ = os.Remove(tmpPath)
-			if err := winapi.CopyFileReFS(c.pathA, tmpPath); err != nil {
+			tmp, err := os.CreateTemp(filepath.Dir(c.pathB), "*.owdedup.tmp")
+			if err != nil {
+				return res, err
+			}
+			tmpPath := tmp.Name()
+			if err := tmp.Close(); err != nil {
+				_ = os.Remove(tmpPath)
+				return res, err
+			}
+			if err := copyFileReFSFn(c.pathA, tmpPath); err != nil {
 				_ = os.Remove(tmpPath)
 				return res, fmt.Errorf("ReFS 块克隆失败 (%s): %w", c.rel, err)
 			}
@@ -277,8 +326,14 @@ func DeduplicateIdenticalFiles(cfg config.Config, logFn func(string)) (DedupResu
 				_ = os.Remove(tmpPath)
 				return res, fmt.Errorf("块克隆后文件大小校验失败 (%s)", c.rel)
 			}
+			current, statErr := os.Stat(c.pathB)
+			hCopy, hashErr := sha256File(tmpPath)
+			if statErr != nil || current.Size() != c.size || !current.ModTime().Equal(c.mtime) || hashErr != nil || hCopy != hB {
+				_ = os.Remove(tmpPath)
+				return res, fmt.Errorf("去重期间文件变化或副本校验失败 (%s)，已停止替换", c.rel)
+			}
 			_ = os.Chtimes(tmpPath, c.mtime, c.mtime)
-			if err := winapi.ReplaceFileAtomic(tmpPath, c.pathB); err != nil {
+			if err := replaceFileAtomicFn(tmpPath, c.pathB); err != nil {
 				_ = os.Remove(tmpPath)
 				return res, fmt.Errorf("原子替换去重文件失败 (%s): %w", c.rel, err)
 			}
@@ -298,7 +353,7 @@ func DeduplicateIdenticalFiles(cfg config.Config, logFn func(string)) (DedupResu
 		res.VolumeFreeDeltaBytes = -int64(freeBefore - freeAfter)
 	}
 
-	logFn(fmt.Sprintf("双服块克隆去重完成！完全相同并重新共享块的文件：%d 个（%.2f GiB）；ReFS 卷立即可用空间变化：+%.2f GiB（ReFS 会在释放整段分配块后自动回收空间）",
+	logFn(fmt.Sprintf("双服去重完成，已处理 %d 个相同文件，逻辑大小 %.2f GiB，卷可用空间变化 %+.2f GiB（含其他后台读写）",
 		res.IdenticalFiles,
 		float64(res.DeduplicatedBytes)/(1024*1024*1024),
 		float64(res.VolumeFreeDeltaBytes)/(1024*1024*1024)))

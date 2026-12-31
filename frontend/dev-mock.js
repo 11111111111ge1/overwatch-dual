@@ -157,6 +157,16 @@
         { pid: 22910, name: "NeacLoader.exe" },
         { pid: 31804, name: "Overwatch.exe" },
       ];
+    } else if (scenario === "config_error") {
+      state.configError = "模拟配置读取失败：C:\\Private\\config.json";
+    } else if (scenario === "account_error") {
+      state.accountBookError = "模拟账号本读取失败：C:\\Private\\accounts.json";
+    } else if (scenario === "process_error") {
+      state.processError = "模拟进程枚举失败";
+    } else if (scenario === "snapshot_error") {
+      state.snapshotWarning = "模拟快照目录不安全";
+    } else if (scenario === "login_error") {
+      state.loginError = "模拟账号本保存失败";
     } else if (scenario === "quick_switch") {
       state.startupMode = { region: "CN", account: "", regionCode: "CN", noLaunch: false };
     }
@@ -258,6 +268,9 @@
 
     return {
       configPath: "C:\\Users\\MockUser\\AppData\\Local\\OverwatchDualRefs\\config.json (Mock)",
+      configError: st.configError || "",
+      accountBookError: st.accountBookError || "",
+      processError: st.processError || "",
       storageMode: st.deployedStorageMode || cfg.storageMode || "auto",
       vhdxExists: st.vhdxExists,
       vhdxSizeBytes: st.vhdxSizeBytes,
@@ -419,12 +432,15 @@
       configDirExists: true,
       snapshotRoot: "C:\\Users\\MockUser\\AppData\\Local\\OverwatchDualRefs\\Snapshots",
       snapshotCount: st.accounts.filter((a) => a.hasSnapshot).length,
+      snapshotPlan: st.snapshotWarning ? "" : JSON.stringify([cfg.snapshotRoot || "default", st.accounts.filter(a => a.hasSnapshot).map(a => [a.account, a.region, a.snapshotUpdatedUtc])]),
+      snapshotWarning: st.snapshotWarning || "",
       runningProcesses: [...new Set(st.runningProcesses.map((p) => p.name))],
       executablePath: "C:\\Users\\MockUser\\OverwatchDualManager.exe",
     };
   }
 
   const mockApp = {
+    async ConfirmUpdateReady() {},
     async GetStartupMode() {
       return { ...st.startupMode };
     },
@@ -481,6 +497,9 @@
       return { success: true, message: msg };
     },
     async DeduplicateSeasonFilesAuto() {
+      if (!st.cfg.autoDedupOnSeasonUpdate || st.runningProcesses.length || st.processError || st.configError || st.accountBookError) {
+        return { success: false, message: "自动去重条件未满足" };
+      }
       emitLog("info", "[Mock] 正在扫描国服与国际服目录文件哈希…");
       await sleep(500);
       st.cfg.lastDedupSeason = extractSeason(st.cnVersion) || "2.26";
@@ -503,7 +522,18 @@
     },
     async RemoveAccount(account, regionCode, deleteSnapshot) {
       const reg = String(regionCode || "").toUpperCase();
+      const gv = gameVersionForRegion(reg);
       st.accounts = st.accounts.filter((a) => !(a.account.toLowerCase() === account.toLowerCase() && a.region === reg));
+      if (gv === "CN" && st.cfg.cnAccount && st.cfg.cnAccount.toLowerCase() === account.toLowerCase()) {
+        const nextCN = st.accounts.find((a) => gameVersionForRegion(a.region) === "CN");
+        st.cfg.cnAccount = nextCN ? nextCN.account : "";
+        st.cfg.cnRegion = "CN";
+      } else if (gv === "Global" && st.cfg.globalAccount && st.cfg.globalAccount.toLowerCase() === account.toLowerCase() && String(st.cfg.globalRegion || "").toUpperCase() === reg) {
+        const nextSame = st.accounts.find((a) => a.region.toUpperCase() === reg);
+        const nextGlobal = nextSame || st.accounts.find((a) => gameVersionForRegion(a.region) === "Global");
+        st.cfg.globalAccount = nextGlobal ? nextGlobal.account : "";
+        if (nextGlobal) st.cfg.globalRegion = nextGlobal.region;
+      }
       emitLog("info", `[Mock] 已移除账号：${account} [${reg}]${deleteSnapshot ? "（含快照）" : ""}`);
       return { success: true, message: `已移除账号：${account} [${reg}]` };
     },
@@ -519,17 +549,6 @@
         : `[Mock] 已清空备注：${account} [${reg}]`;
       emitLog("ok", msg);
       return { success: true, message: msg };
-    },
-    async SetDefaultAccount(account, regionCode) {
-      const reg = String(regionCode || "CN").toUpperCase();
-      if (reg === "CN") {
-        st.cfg.cnAccount = account;
-        st.cfg.cnRegion = "CN";
-      } else {
-        st.cfg.globalAccount = account;
-        st.cfg.globalRegion = reg;
-      }
-      return { success: true, message: "默认账号已更新" };
     },
     async SwitchRegion(region, noLaunch) {
       const targetReg = region === "CN" ? st.cfg.cnRegion || "CN" : st.cfg.globalRegion || "TW";
@@ -576,6 +595,7 @@
     async SaveAccountSnapshot(account, regionCode) {
       await sleep(300);
       const reg = String(regionCode || "CN").toUpperCase();
+      if (st.currentAccount.toLowerCase() !== account.toLowerCase() || st.selectedRegion !== reg) return { success: false, message: "只能更新当前登录账号" };
       const found = st.accounts.find((a) => a.account.toLowerCase() === account.toLowerCase() && a.region === reg);
       if (found) {
         found.hasSnapshot = true;
@@ -590,8 +610,11 @@
       const reg = String(regionCode || "CN").toUpperCase();
       emitLog("info", `[Mock] 已以 [${reg}] 启动战网，等待新账号登录（3 秒后自动模拟检测到新号，也可手动取消）…`);
       st.waitTimer = setTimeout(() => {
+        if (st.loginError) { emit("app:login-wait-done", { found: false, error: st.loginError }); return; }
         const newAcc = `new_${reg.toLowerCase()}_${Math.floor(Math.random() * 900 + 100)}@example.com`;
         st.accounts.push({ account: newAcc, region: reg, note: "模拟新号", hasSnapshot: false, snapshotValueCount: 0, snapshotUpdatedUtc: "" });
+        st.currentAccount = newAcc;
+        st.selectedRegion = reg;
         emitLog("ok", `[Mock] 检测到新登录账号 ${newAcc}，已自动加入 [${reg}] 账号本！`);
         emit("app:login-wait-done", { found: true, account: newAcc, region: reg });
       }, 3000);
@@ -825,6 +848,8 @@
       return buildUninstallPreview();
     },
     async RunUninstall(opts) {
+      const preview = buildUninstallPreview();
+      if (opts.removeSnapshots && (preview.snapshotWarning || !opts.snapshotPlan || opts.snapshotPlan !== preview.snapshotPlan)) return { success: false, message: "快照清单已更改，请重新预览", errors: ["快照未删除"], removedItems: [], skippedItems: [] };
       await sleep(400);
       const removed = [];
       const skipped = [];

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ type App struct {
 	busy          bool
 	cfg           config.Config
 	cfgPath       string
+	configError   string
 	startupMode   StartupMode
 	waitLoginStop chan struct{}
 	watcherStop   chan struct{}
@@ -34,17 +36,26 @@ var (
 	gameProcessNames = []string{"Overwatch.exe", "NeacLoader.exe"}
 
 	listMatchingProcessesFn  = winapi.ListMatchingProcesses
+	countLiveAuthFn          = battlenet.CountLiveUnifiedAuthValues
 	getProcessCreationTimeFn = winapi.GetProcessCreationTime
 	forceKillProcessesFn     = winapi.ForceKillProcesses
 	eventsEmitFn             = runtime.EventsEmit
 	windowUnminimiseFn       = runtime.WindowUnminimise
 	windowShowFn             = runtime.WindowShow
+	quitFn                   = runtime.Quit
+	browserOpenURLFn         = runtime.BrowserOpenURL
+	launchForNewLoginFn      = refs.LaunchForNewLogin
+	checkSeasonDedupFn       = refs.CheckSeasonDedup
+	deduplicateFilesFn       = refs.DeduplicateIdenticalFiles
+	waitLoginPollInterval    = 800 * time.Millisecond
+	waitLoginTimeout         = 3 * time.Minute
 	neacStallThreshold       = 30 * time.Second
 	neacPollInterval         = 2 * time.Second
 	neacInitialDelay         = 1500 * time.Millisecond
 )
 
 type GameProcessStatus struct {
+	Error             string   `json:"error,omitempty"`
 	OverwatchRunning  bool     `json:"overwatchRunning"`
 	NeacLoaderRunning bool     `json:"neacLoaderRunning"`
 	Processes         []string `json:"processes"`
@@ -58,19 +69,22 @@ type StartupMode struct {
 }
 
 type AccountView struct {
-	Account               string `json:"account"`
-	Region                string `json:"region"`
-	GameVersion           string `json:"gameVersion"` // "CN" | "Global"
-	Note                  string `json:"note"`
-	IsCurrent             bool   `json:"isCurrent"`
-	IsDefaultForRegion    bool   `json:"isDefaultForRegion"`
-	InBattleNetSavedList  bool   `json:"inBattleNetSavedList"`
-	HasSnapshot           bool   `json:"hasSnapshot"`
-	SnapshotValueCount    int    `json:"snapshotValueCount"`
-	SnapshotUpdatedUtc    string `json:"snapshotUpdatedUtc"`
+	Account              string `json:"account"`
+	Region               string `json:"region"`
+	GameVersion          string `json:"gameVersion"` // "CN" | "Global"
+	Note                 string `json:"note"`
+	IsCurrent            bool   `json:"isCurrent"`
+	IsDefaultForRegion   bool   `json:"isDefaultForRegion"`
+	InBattleNetSavedList bool   `json:"inBattleNetSavedList"`
+	HasSnapshot          bool   `json:"hasSnapshot"`
+	SnapshotValueCount   int    `json:"snapshotValueCount"`
+	SnapshotUpdatedUtc   string `json:"snapshotUpdatedUtc"`
 }
 
 type SystemStatus struct {
+	ConfigError      string                      `json:"configError,omitempty"`
+	AccountBookError string                      `json:"accountBookError,omitempty"`
+	ProcessError     string                      `json:"processError,omitempty"`
 	ConfigPath       string                      `json:"configPath"`
 	StorageMode      string                      `json:"storageMode"` // "refs" | "diff" | "auto"
 	VHDXExists       bool                        `json:"vhdxExists"`
@@ -103,8 +117,13 @@ type ActionResult struct {
 }
 
 func NewApp(startupMode StartupMode) *App {
-	cfg, cfgPath, _ := config.Load()
+	cfg, cfgPath, err := config.Load()
+	var loadError string
+	if err != nil {
+		loadError = "无法载入设置，请修复配置文件后重新打开程序：" + err.Error()
+	}
 	return &App{
+		configError: loadError,
 		cfg:         cfg,
 		cfgPath:     cfgPath,
 		startupMode: startupMode,
@@ -227,8 +246,12 @@ func (a *App) watchNeacLoaderLoop(stopCh <-chan struct{}) {
 
 // GetGameProcessStatus returns live status of Overwatch.exe and NeacLoader.exe.
 func (a *App) GetGameProcessStatus() GameProcessStatus {
-	procs, _ := listMatchingProcessesFn(gameProcessNames)
+	procs, err := listMatchingProcessesFn(gameProcessNames)
 	st := GameProcessStatus{Processes: []string{}}
+	if err != nil {
+		st.Error = "无法确认游戏进程状态：" + err.Error()
+		return st
+	}
 	seen := map[string]bool{}
 	for _, p := range procs {
 		if strings.EqualFold(p.Name, "Overwatch.exe") {
@@ -255,6 +278,10 @@ func (a *App) ForceKillGame() ActionResult {
 		a.emitLog("info", msg)
 		return ActionResult{Success: true, Message: msg}
 	}
+	if err != nil && len(stillAlive) == 0 {
+		a.emitLog("err", err.Error())
+		return ActionResult{Message: err.Error()}
+	}
 	if len(stillAlive) > 0 {
 		msg := fmt.Sprintf("部分进程未能结束（%s）", strings.Join(stillAlive, ", "))
 		if err != nil {
@@ -271,13 +298,24 @@ func (a *App) ForceKillGame() ActionResult {
 	return ActionResult{Success: true, Message: msg}
 }
 
+var (
+	logIdentity = regexp.MustCompile(`(?i)[a-z0-9._%+~-]+@[a-z0-9.-]+|[+]?\d{7,}|[\pL\d._-]+#\d{3,}`)
+	logProfile  = regexp.MustCompile(`(?i)([a-z]:[\\/]users[\\/])[^\\/\r\n]+`)
+)
+
+func privateLogText(msg string) string {
+	msg = logProfile.ReplaceAllString(msg, "${1}***")
+	msg = logIdentity.ReplaceAllString(msg, "***")
+	return strings.NewReplacer("\r", " ", "\n", " ").Replace(msg)
+}
+
 func (a *App) emitLog(level, msg string) {
 	ts := time.Now().Format("15:04:05")
 	// Also append to local log file (never logs raw tokens)
-	if logDir := filepath.Dir(a.cfgPath); logDir != "" {
+	if logDir := filepath.Dir(a.cfgPath); a.cfgPath != "" && !a.GetConfig().StreamerMode {
 		_ = os.MkdirAll(logDir, 0o755)
 		if f, err := os.OpenFile(filepath.Join(logDir, "app.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-			_, _ = fmt.Fprintf(f, "%s [%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), level, msg)
+			_, _ = fmt.Fprintf(f, "%s [%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), level, privateLogText(msg))
 			f.Close()
 		}
 	}
@@ -291,9 +329,32 @@ func (a *App) emitLog(level, msg string) {
 	})
 }
 
+// A configuration may become unreadable while the GUI is open. Never
+// silently replace a damaged on-disk profile with the in-memory defaults.
+func (a *App) currentConfigError() string {
+	if a.configError != "" {
+		return a.configError
+	}
+	if a.cfgPath == "" {
+		return ""
+	}
+	if _, err := os.Stat(a.cfgPath); os.IsNotExist(err) {
+		return ""
+	} else if err != nil {
+		return "无法检查配置文件：" + err.Error()
+	}
+	if _, err := config.LoadFromPath(a.cfgPath); err != nil {
+		return "无法读取配置，请修复配置文件后重新打开程序：" + err.Error()
+	}
+	return ""
+}
+
 func (a *App) beginOp() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if configError := a.currentConfigError(); configError != "" {
+		return fmt.Errorf("%s", configError)
+	}
 	if a.busy {
 		return fmt.Errorf("已有任务正在执行，请等待完成")
 	}
@@ -313,7 +374,7 @@ func (a *App) GetStartupMode() StartupMode {
 
 func (a *App) Quit() {
 	if a.ctx != nil {
-		runtime.Quit(a.ctx)
+		quitFn(a.ctx)
 	}
 }
 
@@ -324,14 +385,26 @@ func (a *App) GetConfig() config.Config {
 }
 
 func (a *App) SaveConfig(cfg config.Config) ActionResult {
-	if err := config.Save(cfg); err != nil {
+	if err := a.beginOp(); err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer a.endOp()
+	if err := a.persistConfig(cfg); err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
+	}
+	a.emitLog("ok", "设置已保存到 "+a.cfgPath)
+	return ActionResult{Success: true, Message: "设置已保存"}
+}
+
+// Caller owns the operation lock. Publish only after the replacement succeeds.
+func (a *App) persistConfig(cfg config.Config) error {
+	if err := config.Save(cfg); err != nil {
+		return err
 	}
 	a.mu.Lock()
 	a.cfg = cfg
 	a.mu.Unlock()
-	a.emitLog("ok", "设置已保存到 "+a.cfgPath)
-	return ActionResult{Success: true, Message: "设置已保存"}
+	return nil
 }
 
 func (a *App) GetStatus() SystemStatus {
@@ -340,6 +413,9 @@ func (a *App) GetStatus() SystemStatus {
 	busy := a.busy
 	cfgPath := a.cfgPath
 	a.mu.Unlock()
+	if configError := a.currentConfigError(); configError != "" {
+		return SystemStatus{ConfigPath: cfgPath, ConfigError: configError, ActiveMode: "Unknown"}
+	}
 
 	detectedMode := refs.DetectedStorageMode(cfg)
 	storageMode := detectedMode
@@ -364,7 +440,6 @@ func (a *App) GetStatus() SystemStatus {
 	if detectedMode == config.StorageModeDiff {
 		st.VHDXExists = diffInfo.BaseExists || diffInfo.CNExists || diffInfo.GlobalExists
 		st.VHDXSizeBytes = diffInfo.TotalSizeBytes
-		st.DualMigrated = refs.IsDiffMigrated(cfg)
 	} else if fi, err := os.Stat(cfg.VHDXPath()); err == nil && !fi.IsDir() {
 		st.VHDXExists = true
 		st.VHDXSizeBytes = fi.Size()
@@ -374,29 +449,19 @@ func (a *App) GetStatus() SystemStatus {
 		if detectedMode != config.StorageModeDiff {
 			st.CNFolder = refs.ReadBuildInfo(cfg.CNDir())
 			st.GlobalFolder = refs.ReadBuildInfo(cfg.GlobalDir())
-			validCount := 0
-			if st.ActiveFolder.Exists && st.ActiveFolder.Error == "" {
-				validCount++
-			}
-			if st.CNFolder.Exists && st.CNFolder.Error == "" {
-				validCount++
-			}
-			if st.GlobalFolder.Exists && st.GlobalFolder.Error == "" {
-				validCount++
-			}
-			st.DualMigrated = validCount >= 2
+			st.DualMigrated = refs.IsReFSMigrated(cfg)
 		}
-		if st.ActiveFolder.Exists && st.ActiveFolder.Error == "" {
-			if st.ActiveFolder.Branch == cfg.CNBranch {
-				st.ActiveMode = "CN"
-			} else if st.ActiveFolder.Branch == cfg.GlobalBranch {
-				st.ActiveMode = "Global"
-			}
+		st.ActiveMode = refs.ActiveGameMode(cfg, st.Volume)
+		if detectedMode == config.StorageModeDiff {
+			st.DualMigrated = st.ActiveMode != "Unknown"
 		}
 	}
 	st.BattleNetConfig = battlenet.ReadConfigState(cfg.EffectiveBattleNetConfigPath())
-	st.UnifiedAuthCount, st.UnifiedAuthNames = battlenet.CountLiveUnifiedAuthValues()
-	procs, _ := winapi.ListMatchingProcesses([]string{"Overwatch.exe", "NeacLoader.exe", "Battle.net.exe", "Battle.net Launcher.exe", "Agent.exe"})
+	st.UnifiedAuthCount, st.UnifiedAuthNames = countLiveAuthFn()
+	procs, processErr := listMatchingProcessesFn([]string{"Overwatch.exe", "NeacLoader.exe", "Battle.net.exe", "Battle.net Launcher.exe", "Agent.exe"})
+	if processErr != nil {
+		st.ProcessError = "无法确认游戏与战网进程状态：" + processErr.Error()
+	}
 	if procs == nil {
 		procs = []winapi.ProcessInfo{}
 	}
@@ -405,15 +470,30 @@ func (a *App) GetStatus() SystemStatus {
 
 	// Build rich multi-account view
 	snapMap := map[string]battlenet.SnapshotSummary{}
-	for _, s := range st.Snapshots {
-		snapMap[strings.ToLower(s.Account)+"::"+strings.ToUpper(s.Region)] = s
+	for _, snap := range st.Snapshots {
+		key := strings.ToLower(snap.Account) + "::" + strings.ToUpper(snap.Region)
+		previous, exists := snapMap[key]
+		nextTime, _ := time.Parse(time.RFC3339Nano, snap.UpdatedUtc)
+		previousTime, _ := time.Parse(time.RFC3339Nano, previous.UpdatedUtc)
+		hashedPath := battlenet.SnapshotDir(cfg.EffectiveSnapshotRoot(), snap.Account, snap.Region)
+		if !exists || nextTime.After(previousTime) || (nextTime.Equal(previousTime) && strings.EqualFold(snap.DirectoryPath, hashedPath)) {
+			snapMap[key] = snap
+		}
 	}
 	savedSet := map[string]bool{}
 	for _, acc := range st.BattleNetConfig.SavedAccounts {
 		savedSet[strings.ToLower(acc)] = true
 	}
 
-	book := battlenet.LoadAccountBook(cfg.EffectiveBattleNetConfigPath(), cfg.CNAccount, cfg.GlobalAccount, cfg.GlobalRegion)
+	book, err := battlenet.ReadAccountBook()
+	if err != nil && !os.IsNotExist(err) {
+		st.AccountBookError = err.Error()
+	} else if os.IsNotExist(err) {
+		// No profile remains after uninstall. Never re-import on a status refresh.
+		if _, statErr := os.Stat(cfgPath); statErr == nil {
+			book = battlenet.LoadAccountBook(cfg.EffectiveBattleNetConfigPath(), cfg.CNAccount, cfg.GlobalAccount, cfg.GlobalRegion)
+		}
+	}
 	views := make([]AccountView, 0, len(book))
 	for _, e := range book {
 		key := strings.ToLower(e.Account) + "::" + strings.ToUpper(e.Region)
@@ -426,7 +506,7 @@ func (a *App) GetStatus() SystemStatus {
 			Region:               e.Region,
 			GameVersion:          gv,
 			Note:                 e.Note,
-			IsCurrent:            strings.EqualFold(st.BattleNetConfig.CurrentAccount, e.Account) && strings.EqualFold(st.BattleNetConfig.SelectedRegion, e.Region),
+			IsCurrent:            st.BattleNetConfig.RegionExplicit && strings.EqualFold(st.BattleNetConfig.CurrentAccount, e.Account) && strings.EqualFold(st.BattleNetConfig.SelectedRegion, e.Region),
 			IsDefaultForRegion:   isDefault,
 			InBattleNetSavedList: savedSet[strings.ToLower(e.Account)],
 			HasSnapshot:          hasSnap,
@@ -472,7 +552,20 @@ func (a *App) deduplicateSeasonFiles(auto bool) ActionResult {
 	defer a.endOp()
 
 	cfg := a.GetConfig()
-	res, err := refs.DeduplicateIdenticalFiles(cfg, func(m string) { a.emitLog("info", m) })
+	workCfg := cfg
+	if auto {
+		if !cfg.AutoDedupOnSeasonUpdate || !checkSeasonDedupFn(cfg).NeedsDedup {
+			return ActionResult{Success: true, Message: "无需自动去重"}
+		}
+		workCfg.AutoCloseBattleNet = false
+		procs, err := listMatchingProcessesFn([]string{"Overwatch.exe", "NeacLoader.exe", "Battle.net.exe", "Battle.net Launcher.exe", "Agent.exe"})
+		if err != nil || len(procs) > 0 {
+			msg := "游戏或战网正在运行，或无法确认进程状态，本次跳过自动去重"
+			a.emitLog("info", msg)
+			return ActionResult{Success: true, Message: msg}
+		}
+	}
+	res, err := deduplicateFilesFn(workCfg, func(m string) { a.emitLog("info", m) })
 	if err != nil {
 		a.emitLog("err", "块克隆去重失败："+err.Error())
 		return ActionResult{Success: false, Message: err.Error()}
@@ -481,13 +574,14 @@ func (a *App) deduplicateSeasonFiles(auto bool) ActionResult {
 		cfg.LastDedupSeason = res.Season
 		cfg.LastDedupTime = time.Now().UTC().Format(time.RFC3339)
 		cfg.LastDedupBytes = res.DeduplicatedBytes
-		_ = config.Save(cfg)
-		a.mu.Lock()
-		a.cfg = cfg
-		a.mu.Unlock()
+		if err := a.persistConfig(cfg); err != nil {
+			msg := "文件处理完成，但赛季记录未保存：" + err.Error()
+			a.emitLog("err", msg)
+			return ActionResult{Message: msg}
+		}
 	}
-	msg := fmt.Sprintf("去重完成：重新块克隆 %d 个完全相同文件（%.2f GiB），已记录赛季 %s",
-		res.IdenticalFiles, float64(res.DeduplicatedBytes)/(1024*1024*1024), res.Season)
+	msg := fmt.Sprintf("去重完成，处理 %d 个相同文件（逻辑大小 %.2f GiB），卷可用空间变化 %+.2f GiB",
+		res.IdenticalFiles, float64(res.DeduplicatedBytes)/(1024*1024*1024), float64(res.VolumeFreeDeltaBytes)/(1024*1024*1024))
 	if auto {
 		a.emitLog("info", msg)
 	} else {
@@ -496,10 +590,35 @@ func (a *App) deduplicateSeasonFiles(auto bool) ActionResult {
 	return ActionResult{Success: true, Message: msg}
 }
 
+// accountBookForOperation fails closed on a damaged profile; missing is allowed
+// for a deliberate first import. Status queries never write it.
+func accountBookForOperation(cfg config.Config) ([]battlenet.AccountEntry, error) {
+	book, err := battlenet.ReadAccountBook()
+	if err == nil {
+		return book, nil
+	}
+	if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("无法读取账号本：%w", err)
+	}
+	return battlenet.LoadAccountBook(cfg.EffectiveBattleNetConfigPath(), cfg.CNAccount, cfg.GlobalAccount, cfg.GlobalRegion), nil
+}
+
 // AddAccount adds an (account, regionCode) entry to the multi-account book.
 func (a *App) AddAccount(account, regionCode, note string) ActionResult {
+	if err := a.beginOp(); err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer a.endOp()
 	cfg := a.GetConfig()
-	book := battlenet.LoadAccountBook(cfg.EffectiveBattleNetConfigPath(), cfg.CNAccount, cfg.GlobalAccount, cfg.GlobalRegion)
+	unlock, err := refs.LockDeployment(cfg)
+	if err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer unlock()
+	book, err := accountBookForOperation(cfg)
+	if err != nil {
+		return ActionResult{Message: err.Error()}
+	}
 	_, added, err := battlenet.AddAccountEntry(book, account, regionCode, note)
 	if err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
@@ -513,16 +632,84 @@ func (a *App) AddAccount(account, regionCode, note string) ActionResult {
 }
 
 // RemoveAccount removes an (account, regionCode) entry from the multi-account book (and optionally its snapshot).
+// If the removed account was recorded as the last-used CN or Global account, it automatically falls back
+// to the first remaining account in the same version (preferring the same region), or clears the field if none remains.
 func (a *App) RemoveAccount(account, regionCode string, deleteSnapshot bool) ActionResult {
+	if err := a.beginOp(); err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer a.endOp()
+	if _, err := battlenet.NormalizeRegion(regionCode); err != nil || strings.TrimSpace(account) == "" {
+		return ActionResult{Message: "账号或区服无效"}
+	}
 	cfg := a.GetConfig()
-	book := battlenet.LoadAccountBook(cfg.EffectiveBattleNetConfigPath(), cfg.CNAccount, cfg.GlobalAccount, cfg.GlobalRegion)
-	_, removed, err := battlenet.RemoveAccountEntry(book, account, regionCode)
+	unlock, err := refs.LockDeployment(cfg)
+	if err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer unlock()
+	book, err := accountBookForOperation(cfg)
+	if err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	updatedBook, removed, err := battlenet.RemoveAccountEntry(book, account, regionCode)
 	if err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
-	if deleteSnapshot {
-		_ = battlenet.RemoveSnapshot(cfg.EffectiveSnapshotRoot(), account, regionCode)
+
+	// Reconcile last-used account fallback even if the account was only referenced in config.
+	if normReg, normErr := battlenet.NormalizeRegion(regionCode); normErr == nil {
+		accTrim := strings.TrimSpace(account)
+		gv := battlenet.GameVersionForRegion(normReg)
+		changed := false
+		if gv == "CN" && strings.EqualFold(cfg.CNAccount, accTrim) {
+			nextAcc := ""
+			for _, e := range updatedBook {
+				if battlenet.GameVersionForRegion(e.Region) == "CN" {
+					nextAcc = e.Account
+					break
+				}
+			}
+			cfg.CNAccount = nextAcc
+			cfg.CNRegion = "CN"
+			changed = true
+		} else if gv == "Global" && strings.EqualFold(cfg.GlobalAccount, accTrim) && strings.EqualFold(cfg.GlobalRegion, normReg) {
+			nextAcc := ""
+			nextReg := ""
+			for _, e := range updatedBook {
+				if strings.EqualFold(e.Region, normReg) {
+					nextAcc = e.Account
+					nextReg = e.Region
+					break
+				}
+			}
+			if nextAcc == "" {
+				for _, e := range updatedBook {
+					if battlenet.GameVersionForRegion(e.Region) == "Global" {
+						nextAcc = e.Account
+						nextReg = e.Region
+						break
+					}
+				}
+			}
+			cfg.GlobalAccount = nextAcc
+			if nextReg != "" {
+				cfg.GlobalRegion = nextReg
+			}
+			changed = true
+		}
+		if changed {
+			if err := a.persistConfig(cfg); err != nil {
+				return ActionResult{Message: "账号本已更新，保存上次账号失败：" + err.Error()}
+			}
+		}
 	}
+	if deleteSnapshot {
+		if err := battlenet.RemoveSnapshot(cfg.EffectiveSnapshotRoot(), account, regionCode); err != nil {
+			return ActionResult{Message: "账号本已处理，删除快照失败：" + err.Error()}
+		}
+	}
+
 	if !removed {
 		return ActionResult{Success: true, Message: "该账号不在本地账号本中"}
 	}
@@ -533,8 +720,20 @@ func (a *App) RemoveAccount(account, regionCode string, deleteSnapshot bool) Act
 
 // UpdateAccountNote updates or clears the note for an (account, regionCode) entry in the account book.
 func (a *App) UpdateAccountNote(account, regionCode, note string) ActionResult {
+	if err := a.beginOp(); err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer a.endOp()
 	cfg := a.GetConfig()
-	book := battlenet.LoadAccountBook(cfg.EffectiveBattleNetConfigPath(), cfg.CNAccount, cfg.GlobalAccount, cfg.GlobalRegion)
+	unlock, err := refs.LockDeployment(cfg)
+	if err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer unlock()
+	book, err := accountBookForOperation(cfg)
+	if err != nil {
+		return ActionResult{Message: err.Error()}
+	}
 	_, ok, err := battlenet.UpdateAccountNote(book, account, regionCode, note)
 	if err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
@@ -547,31 +746,13 @@ func (a *App) UpdateAccountNote(account, regionCode, note string) ActionResult {
 	if trimmed == "" {
 		msg = fmt.Sprintf("已清空备注：%s [%s]", account, battlenet.RegionLabel(regionCode))
 	} else {
-		msg = fmt.Sprintf("已更新备注：%s [%s] → %s", account, battlenet.RegionLabel(regionCode), trimmed)
+		msg = fmt.Sprintf("已更新备注：%s [%s]", account, battlenet.RegionLabel(regionCode))
 	}
 	a.emitLog("ok", msg)
 	return ActionResult{Success: true, Message: msg}
 }
 
-// SetDefaultAccount sets a specific account as the default quick-switch account for CN or Global shortcuts.
-func (a *App) SetDefaultAccount(account, regionCode string) ActionResult {
-	cfg := a.GetConfig()
-	reg, err := battlenet.NormalizeRegion(regionCode)
-	if err != nil {
-		return ActionResult{Success: false, Message: err.Error()}
-	}
-	cfg.EnableAccountSwitch = true
-	if reg == "CN" {
-		cfg.CNAccount = strings.TrimSpace(account)
-		cfg.CNRegion = "CN"
-	} else {
-		cfg.GlobalAccount = strings.TrimSpace(account)
-		cfg.GlobalRegion = reg
-	}
-	return a.SaveConfig(cfg)
-}
-
-// SwitchRegion switches CN or Global using the default account for that version.
+// SwitchRegion switches CN or Global using the last logged-in account for that version.
 func (a *App) SwitchRegion(region string, noLaunch bool) ActionResult {
 	if err := a.beginOp(); err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
@@ -579,7 +760,10 @@ func (a *App) SwitchRegion(region string, noLaunch bool) ActionResult {
 	defer a.endOp()
 
 	cfg := a.GetConfig()
-	a.emitLog("info", fmt.Sprintf("开始切换到 %s 默认账号（不启动战网=%v）…", region, noLaunch))
+	if _, err := accountBookForOperation(cfg); err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	a.emitLog("info", fmt.Sprintf("开始切换到 %s 上次登录账号（不启动战网=%v）…", region, noLaunch))
 	err := refs.SwitchRegion(cfg, region, noLaunch, func(m string) {
 		a.emitLog("info", m)
 	})
@@ -587,60 +771,53 @@ func (a *App) SwitchRegion(region string, noLaunch bool) ActionResult {
 		a.emitLog("err", "切换失败："+err.Error())
 		return ActionResult{Success: false, Message: err.Error()}
 	}
-	a.recordLastActiveMode(region)
+	if err := a.recordLastActiveMode(region); err != nil {
+		msg := "切换完成，保存活动区服失败：" + err.Error()
+		a.emitLog("err", msg)
+		return ActionResult{Message: msg}
+	}
 	a.emitLog("ok", fmt.Sprintf("切换 %s 完成！", region))
 	return ActionResult{Success: true, Message: fmt.Sprintf("已成功切换到 %s", region)}
 }
 
-func (a *App) recordLastActiveMode(mode string) {
-	if mode != "CN" && mode != "Global" {
-		return
+func (a *App) recordLastActiveMode(mode string) error {
+	cfg := a.GetConfig()
+	if (mode != "CN" && mode != "Global") || cfg.LastActiveMode == mode {
+		return nil
 	}
-	a.mu.Lock()
-	if a.cfg.LastActiveMode == mode {
-		a.mu.Unlock()
-		return
-	}
-	a.cfg.LastActiveMode = mode
-	cfgCopy := a.cfg
-	a.mu.Unlock()
-	_ = config.Save(cfgCopy)
+	cfg.LastActiveMode = mode
+	return a.persistConfig(cfg)
 }
 
-func (a *App) recordLastSwitchedAccount(account, regionCode string) {
+func (a *App) recordLastSwitchedAccount(account, regionCode string) error {
 	normReg, err := battlenet.NormalizeRegion(regionCode)
 	if err != nil {
-		return
+		return err
 	}
-	gv := battlenet.GameVersionForRegion(normReg)
-	acc := strings.TrimSpace(account)
-
-	a.mu.Lock()
-	changed := false
-	if a.cfg.LastActiveMode != gv {
-		a.cfg.LastActiveMode = gv
-		changed = true
-	}
-	if acc != "" {
-		if gv == "CN" {
-			if a.cfg.CNAccount != acc || a.cfg.CNRegion != "CN" {
-				a.cfg.CNAccount = acc
-				a.cfg.CNRegion = "CN"
-				changed = true
-			}
+	cfg := a.GetConfig()
+	next := cfg
+	next.LastActiveMode = battlenet.GameVersionForRegion(normReg)
+	if acc := strings.TrimSpace(account); acc != "" {
+		if next.LastActiveMode == "CN" {
+			next.CNAccount, next.CNRegion = acc, normReg
 		} else {
-			if a.cfg.GlobalAccount != acc || a.cfg.GlobalRegion != normReg {
-				a.cfg.GlobalAccount = acc
-				a.cfg.GlobalRegion = normReg
-				changed = true
-			}
+			next.GlobalAccount, next.GlobalRegion = acc, normReg
 		}
 	}
-	cfgCopy := a.cfg
-	a.mu.Unlock()
-	if changed {
-		_ = config.Save(cfgCopy)
+	if next == cfg {
+		return nil
 	}
+	return a.persistConfig(next)
+}
+
+func (a *App) rememberAccount(book []battlenet.AccountEntry, account, region string) error {
+	if _, _, err := battlenet.AddAccountEntry(book, account, region, ""); err != nil {
+		return fmt.Errorf("保存账号本失败：%w", err)
+	}
+	if err := a.recordLastSwitchedAccount(account, region); err != nil {
+		return fmt.Errorf("保存上次登录账号失败：%w", err)
+	}
+	return nil
 }
 
 // SwitchAccount switches to ANY specific (account, regionCode) across CN/TW/KR/US/EU.
@@ -655,7 +832,15 @@ func (a *App) SwitchAccount(account, regionCode string, noLaunch bool) ActionRes
 	if err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
+	account = strings.TrimSpace(account)
+	if account == "" || strings.ContainsAny(account, "\r\n\",") || len(account) > 128 {
+		return ActionResult{Message: "账号格式无效"}
+	}
 	gv := battlenet.GameVersionForRegion(normReg)
+	book, err := accountBookForOperation(cfg)
+	if err != nil {
+		return ActionResult{Message: err.Error()}
+	}
 	modeLabel := "ReFS"
 	if refs.DetectedStorageMode(cfg) == config.StorageModeDiff {
 		modeLabel = "差分 VHDX"
@@ -668,10 +853,11 @@ func (a *App) SwitchAccount(account, regionCode string, noLaunch bool) ActionRes
 		a.emitLog("err", "切换失败："+err.Error())
 		return ActionResult{Success: false, Message: err.Error()}
 	}
-	a.recordLastSwitchedAccount(account, normReg)
-	// Ensure switched account is recorded in account book
-	book := battlenet.LoadAccountBook(cfg.EffectiveBattleNetConfigPath(), cfg.CNAccount, cfg.GlobalAccount, cfg.GlobalRegion)
-	_, _, _ = battlenet.AddAccountEntry(book, account, normReg, "")
+	if err := a.rememberAccount(book, account, normReg); err != nil {
+		msg := "切换完成，" + err.Error()
+		a.emitLog("err", msg)
+		return ActionResult{Message: msg}
+	}
 	a.emitLog("ok", fmt.Sprintf("已切换到 %s [%s]！", account, battlenet.RegionLabel(normReg)))
 	return ActionResult{Success: true, Message: fmt.Sprintf("已切换到 %s [%s]", account, battlenet.RegionLabel(normReg))}
 }
@@ -685,12 +871,27 @@ func (a *App) SaveCurrentSnapshot() ActionResult {
 	defer a.endOp()
 
 	cfg := a.GetConfig()
+	unlock, err := refs.LockDeployment(cfg)
+	if err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer unlock()
+	book, err := accountBookForOperation(cfg)
+	if err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	// Confirm the selected account before requesting a process shutdown.
+	selected := battlenet.ReadConfigState(cfg.EffectiveBattleNetConfigPath())
+	if !selected.RegionExplicit || selected.CurrentAccount == "" {
+		return ActionResult{Message: "无法确认当前战网账号和区服"}
+	}
+
 	if err := winapi.WaitUntilIdle(true, 45*time.Second, func(m string) { a.emitLog("info", m) }); err != nil {
 		a.emitLog("err", err.Error())
 		return ActionResult{Success: false, Message: err.Error()}
 	}
 	cur := battlenet.ReadConfigState(cfg.EffectiveBattleNetConfigPath())
-	if !cur.Exists || cur.CurrentAccount == "" {
+	if !cur.Exists || !cur.RegionExplicit || !strings.EqualFold(cur.CurrentAccount, selected.CurrentAccount) || cur.SelectedRegion != selected.SelectedRegion {
 		return ActionResult{Success: false, Message: "未能从 Battle.net.config 读取到当前登录账号"}
 	}
 	info, err := battlenet.SaveSnapshot(cfg.EffectiveSnapshotRoot(), cfg.EffectiveBattleNetConfigPath(), cur.CurrentAccount, cur.SelectedRegion)
@@ -698,8 +899,9 @@ func (a *App) SaveCurrentSnapshot() ActionResult {
 		a.emitLog("err", "保存当前快照失败："+err.Error())
 		return ActionResult{Success: false, Message: err.Error()}
 	}
-	book := battlenet.LoadAccountBook(cfg.EffectiveBattleNetConfigPath(), cfg.CNAccount, cfg.GlobalAccount, cfg.GlobalRegion)
-	_, _, _ = battlenet.AddAccountEntry(book, cur.CurrentAccount, cur.SelectedRegion, "")
+	if _, _, err := battlenet.AddAccountEntry(book, cur.CurrentAccount, cur.SelectedRegion, ""); err != nil {
+		return ActionResult{Message: "已保存快照，更新账号本失败：" + err.Error()}
+	}
 	msg := fmt.Sprintf("已更新当前快照：%s [%s]（%d 个 UnifiedAuth 凭证）", info.Account, battlenet.RegionLabel(info.Region), info.UnifiedAuthValueCount)
 	a.emitLog("ok", msg)
 	return ActionResult{Success: true, Message: msg}
@@ -713,9 +915,21 @@ func (a *App) SaveAccountSnapshot(account, regionCode string, autoClose bool) Ac
 	defer a.endOp()
 
 	cfg := a.GetConfig()
+	unlock, err := refs.LockDeployment(cfg)
+	if err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer unlock()
 	normReg, err := battlenet.NormalizeRegion(regionCode)
 	if err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
+	}
+	if _, err := accountBookForOperation(cfg); err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	cur := battlenet.ReadConfigState(cfg.EffectiveBattleNetConfigPath())
+	if !cur.RegionExplicit || !strings.EqualFold(cur.CurrentAccount, strings.TrimSpace(account)) || cur.SelectedRegion != normReg {
+		return ActionResult{Message: "当前战网账号或区服与目标不符，请先登录目标账号"}
 	}
 	if autoClose {
 		if err := winapi.WaitUntilIdle(true, 45*time.Second, func(m string) { a.emitLog("info", m) }); err != nil {
@@ -739,7 +953,8 @@ func (a *App) SaveAccountSnapshot(account, regionCode string, autoClose bool) Ac
 }
 
 // LaunchAndWaitForLogin launches Battle.net for a chosen region (after aligning ReFS folder)
-// and polls Battle.net.config SavedAccountNames every 800ms for up to 3 minutes to auto-detect a new login.
+// and polls Battle.net.config every 800ms for up to 3 minutes to auto-detect a new login
+// (including both brand-new SavedAccountNames entries and previously saved accounts not yet in our local book).
 func (a *App) LaunchAndWaitForLogin(regionCode string) ActionResult {
 	if err := a.beginOp(); err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
@@ -753,60 +968,68 @@ func (a *App) LaunchAndWaitForLogin(regionCode string) ActionResult {
 
 	bnetCfgPath := cfg.EffectiveBattleNetConfigPath()
 	before := battlenet.ReadConfigState(bnetCfgPath)
-	baseline := map[string]bool{}
-	for _, acc := range before.SavedAccounts {
-		baseline[strings.ToLower(acc)] = true
+	book, err := accountBookForOperation(cfg)
+	if err != nil {
+		a.endOp()
+		return ActionResult{Message: err.Error()}
 	}
 
 	a.emitLog("info", fmt.Sprintf("准备以 [%s] 启动战网以登录新账号（请务必勾选“记住密码”）…", battlenet.RegionLabel(normReg)))
-	if err := refs.LaunchForNewLogin(cfg, normReg, func(m string) { a.emitLog("info", m) }); err != nil {
+	if err := launchForNewLoginFn(cfg, normReg, func(m string) { a.emitLog("info", m) }); err != nil {
 		a.endOp()
 		a.emitLog("err", err.Error())
 		return ActionResult{Success: false, Message: err.Error()}
 	}
 
+	// Keep other manager instances from changing the deployment during login
+	// observation. The launcher itself already released its internal lock.
+	unlock, lockErr := refs.LockDeployment(cfg)
+	if lockErr != nil {
+		a.endOp()
+		return ActionResult{Message: "已启动战网，但无法锁定部署以安全监听登录：" + lockErr.Error()}
+	}
 	stopCh := make(chan struct{})
 	a.mu.Lock()
 	a.waitLoginStop = stopCh
 	a.mu.Unlock()
 
 	go func() {
-		defer a.endOp()
-		defer func() {
+		finish := func(payload map[string]any) {
+			unlock()
 			a.mu.Lock()
 			a.waitLoginStop = nil
+			a.busy = false
 			a.mu.Unlock()
-		}()
-		deadline := time.Now().Add(3 * time.Minute)
-		ticker := time.NewTicker(800 * time.Millisecond)
+			if a.ctx != nil {
+				eventsEmitFn(a.ctx, "app:login-wait-done", payload)
+			}
+		}
+		deadline := time.Now().Add(waitLoginTimeout)
+		ticker := time.NewTicker(waitLoginPollInterval)
 		defer ticker.Stop()
 		for time.Now().Before(deadline) {
 			select {
 			case <-stopCh:
 				a.emitLog("info", "已取消新账号登录监听。")
-				if a.ctx != nil {
-					runtime.EventsEmit(a.ctx, "app:login-wait-done", map[string]any{"found": false, "cancelled": true})
-				}
+				finish(map[string]any{"found": false, "cancelled": true})
 				return
 			case <-ticker.C:
 				cur := battlenet.ReadConfigState(bnetCfgPath)
-				for _, acc := range cur.SavedAccounts {
-					if !baseline[strings.ToLower(acc)] {
-						book := battlenet.LoadAccountBook(bnetCfgPath, cfg.CNAccount, cfg.GlobalAccount, cfg.GlobalRegion)
-						_, _, _ = battlenet.AddAccountEntry(book, acc, normReg, "")
-						a.emitLog("ok", fmt.Sprintf("检测到新登录账号 %s，已自动加入 [%s] 账号本！", acc, battlenet.RegionLabel(normReg)))
-						if a.ctx != nil {
-							runtime.EventsEmit(a.ctx, "app:login-wait-done", map[string]any{"found": true, "account": acc, "region": normReg})
-						}
+				detectedAcc := cur.CurrentAccount
+				if cur.RegionExplicit && cur.SelectedRegion == normReg && detectedAcc != "" && !strings.EqualFold(detectedAcc, before.CurrentAccount) {
+					if err := a.rememberAccount(book, detectedAcc, normReg); err != nil {
+						a.emitLog("err", err.Error())
+						finish(map[string]any{"found": false, "error": err.Error()})
 						return
 					}
+					a.emitLog("ok", fmt.Sprintf("检测到新登录账号 %s，已自动加入 [%s] 账号本！", detectedAcc, battlenet.RegionLabel(normReg)))
+					finish(map[string]any{"found": true, "account": detectedAcc, "region": normReg})
+					return
 				}
 			}
 		}
 		a.emitLog("err", "等待新账号登录超时（3 分钟）。请确认登录时已勾选“记住密码”，或手动输入账号添加。")
-		if a.ctx != nil {
-			runtime.EventsEmit(a.ctx, "app:login-wait-done", map[string]any{"found": false, "timeout": true})
-		}
+		finish(map[string]any{"found": false, "timeout": true})
 	}()
 
 	return ActionResult{Success: true, Message: "已启动战网，正在监听新账号登录（最长 3 分钟）…"}
@@ -847,6 +1070,14 @@ func (a *App) RestoreSnapshot(account, regionCode string, replace bool) ActionRe
 	defer a.endOp()
 
 	cfg := a.GetConfig()
+	unlock, err := refs.LockDeployment(cfg)
+	if err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer unlock()
+	if _, err := accountBookForOperation(cfg); err != nil {
+		return ActionResult{Message: err.Error()}
+	}
 	if err := winapi.WaitUntilIdle(cfg.AutoCloseBattleNet, 45*time.Second, func(m string) { a.emitLog("info", m) }); err != nil {
 		a.emitLog("err", err.Error())
 		return ActionResult{Success: false, Message: err.Error()}
@@ -869,7 +1100,19 @@ func (a *App) RestoreSnapshot(account, regionCode string, replace bool) ActionRe
 }
 
 func (a *App) RemoveSnapshot(account, regionCode string) ActionResult {
+	if err := a.beginOp(); err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer a.endOp()
 	cfg := a.GetConfig()
+	unlock, err := refs.LockDeployment(cfg)
+	if err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer unlock()
+	if _, err := accountBookForOperation(cfg); err != nil {
+		return ActionResult{Message: err.Error()}
+	}
 	if err := battlenet.RemoveSnapshot(cfg.EffectiveSnapshotRoot(), account, regionCode); err != nil {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
@@ -949,22 +1192,32 @@ func (a *App) MigrateDualVersions() ActionResult {
 		a.emitLog("err", err.Error())
 		return ActionResult{Success: false, Message: err.Error()}
 	}
-	_, _ = refs.EnsureExeInRuntimeDir(cfg, func(m string) { a.emitLog("info", m) })
+	if _, err := refs.EnsureExeInRuntimeDir(cfg, func(m string) { a.emitLog("info", m) }); err != nil {
+		a.emitLog("warn", "游戏迁移已完成，但无法准备安装目录中的管理器："+err.Error())
+	}
 	msg := "双服 ReFS 克隆迁移与校验完成"
 	if refs.DetectedStorageMode(cfg) == config.StorageModeDiff {
 		msg = "双服差分 VHDX 迁移与校验完成"
 	}
 	activeSt := refs.ReadBuildInfo(cfg.ActiveDir())
 	if activeSt.Exists && activeSt.Error == "" && activeSt.Branch == cfg.CNBranch {
-		a.recordLastActiveMode("CN")
+		err = a.recordLastActiveMode("CN")
 	} else if activeSt.Exists && activeSt.Error == "" && activeSt.Branch == cfg.GlobalBranch {
-		a.recordLastActiveMode("Global")
+		err = a.recordLastActiveMode("Global")
+	}
+	if err != nil {
+		a.emitLog("err", "迁移完成，保存活动区服失败："+err.Error())
+		return ActionResult{Message: "迁移完成，保存活动区服失败：" + err.Error()}
 	}
 	a.emitLog("ok", msg+"！")
 	return ActionResult{Success: true, Message: msg}
 }
 
 func (a *App) CreateDesktopShortcuts() ActionResult {
+	if err := a.beginOp(); err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer a.endOp()
 	err := refs.CreateDesktopShortcuts(a.GetConfig(), func(m string) { a.emitLog("ok", m) })
 	if err != nil {
 		a.emitLog("err", err.Error())
@@ -974,7 +1227,15 @@ func (a *App) CreateDesktopShortcuts() ActionResult {
 }
 
 func (a *App) CreateAccountShortcut(account, regionCode, note string) ActionResult {
-	err := refs.CreateAccountDesktopShortcut(a.GetConfig(), account, regionCode, note, func(m string) { a.emitLog("ok", m) })
+	if err := a.beginOp(); err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer a.endOp()
+	cfg := a.GetConfig()
+	if _, err := accountBookForOperation(cfg); err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	err := refs.CreateAccountDesktopShortcut(cfg, account, regionCode, note, func(m string) { a.emitLog("ok", m) })
 	if err != nil {
 		a.emitLog("err", err.Error())
 		return ActionResult{Success: false, Message: err.Error()}
@@ -1071,6 +1332,10 @@ func (a *App) DetectGameBranch(dir string) refs.FolderStatus {
 
 // LaunchBattleNet starts the configured Battle.net launcher (used in Install Wizard to locate the game folder).
 func (a *App) LaunchBattleNet() ActionResult {
+	if err := a.beginOp(); err != nil {
+		return ActionResult{Message: err.Error()}
+	}
+	defer a.endOp()
 	cfg := a.GetConfig()
 	if _, err := os.Stat(cfg.Launcher); err != nil {
 		msg := "未找到战网启动器：" + cfg.Launcher
@@ -1117,7 +1382,7 @@ func (a *App) RunUninstall(opts refs.UninstallOptions) refs.UninstallResult {
 	emitUI := func(level, msg string) {
 		if opts.RemoveConfig {
 			if a.ctx != nil {
-				runtime.EventsEmit(a.ctx, "app:log", map[string]string{
+				eventsEmitFn(a.ctx, "app:log", map[string]string{
 					"time":  time.Now().Format("15:04:05"),
 					"level": level,
 					"text":  msg,
@@ -1196,7 +1461,7 @@ func (a *App) DownloadAndApplyUpdate() ActionResult {
 		return ActionResult{Success: true, Message: check.Message}
 	}
 
-	exePath, err := os.Executable()
+	exePath, err := refs.UpdateTargetExe(cfg)
 	if err != nil {
 		msg := "无法定位当前程序路径：" + err.Error()
 		emitProg(updater.ProgressEvent{Stage: "error", Message: msg})
@@ -1207,12 +1472,23 @@ func (a *App) DownloadAndApplyUpdate() ActionResult {
 		exePath = resolved
 	}
 
-	updateDir := filepath.Join(os.TempDir(), "OverwatchDualUpdate")
-	stagedName := check.AssetName
-	if stagedName == "" {
-		stagedName = "OverwatchDualManager-update.exe"
+	// Separate attempts avoid local path collisions and never use a release
+	// tag or remote asset filename as a filesystem path.
+	updateDir, err := os.MkdirTemp("", "OverwatchDualUpdate-")
+	if err != nil {
+		msg := "无法建立独立更新暂存目录：" + err.Error()
+		emitProg(updater.ProgressEvent{Stage: "error", Message: msg})
+		a.emitLog("err", msg)
+		return ActionResult{Message: msg}
 	}
-	stagedPath := filepath.Join(updateDir, fmt.Sprintf("%s-%s", check.LatestVersion, stagedName))
+	stagedPath := filepath.Join(updateDir, "staged.exe")
+	launched := false
+	defer func() {
+		if !launched {
+			_ = os.Remove(stagedPath)
+			_ = os.Remove(updateDir) // only remove empty attempt directories; preserve diagnostics
+		}
+	}()
 
 	expectedHash, err := updater.DownloadAndVerify(ctx, check, stagedPath, updater.Options{
 		Repo:   cfg.UpdateRepo,
@@ -1224,8 +1500,12 @@ func (a *App) DownloadAndApplyUpdate() ActionResult {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
 
+	shortHash := expectedHash
+	if len(shortHash) > 12 {
+		shortHash = shortHash[:12]
+	}
 	emitProg(updater.ProgressEvent{Stage: "applying", Percent: 100, Message: "SHA-256 校验通过，正在启动安全替换并重启…"})
-	a.emitLog("ok", fmt.Sprintf("更新包 %s 下载并校验通过（SHA-256: %s…），即将自动替换并重启。", check.LatestVersion, expectedHash[:12]))
+	a.emitLog("ok", fmt.Sprintf("更新包 %s 下载并校验通过（SHA-256: %s…），即将自动替换并重启。", check.LatestVersion, shortHash))
 
 	if err := updater.LaunchReplaceScript(exePath, stagedPath, expectedHash); err != nil {
 		_ = os.Remove(stagedPath)
@@ -1234,10 +1514,11 @@ func (a *App) DownloadAndApplyUpdate() ActionResult {
 		return ActionResult{Success: false, Message: err.Error()}
 	}
 
+	launched = true
 	go func() {
 		time.Sleep(400 * time.Millisecond)
 		if a.ctx != nil {
-			runtime.Quit(a.ctx)
+			quitFn(a.ctx)
 		}
 	}()
 	return ActionResult{Success: true, Message: fmt.Sprintf("校验通过，正在更新到 %s 并自动重启…", check.LatestVersion)}
@@ -1250,7 +1531,7 @@ func (a *App) OpenExternalURL(rawURL string) ActionResult {
 		return ActionResult{Success: false, Message: "仅允许打开 https://github.com/ 链接"}
 	}
 	if a.ctx != nil {
-		runtime.BrowserOpenURL(a.ctx, u)
+		browserOpenURLFn(a.ctx, u)
 	}
 	return ActionResult{Success: true, Message: "已在浏览器中打开"}
 }

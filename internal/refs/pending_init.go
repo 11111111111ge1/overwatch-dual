@@ -2,6 +2,7 @@ package refs
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -19,15 +20,24 @@ type PendingInitState struct {
 }
 
 func readPendingInitState(cfg config.Config) PendingInitState {
+	st, _ := loadPendingInitState(cfg)
+	return st
+}
+
+func loadPendingInitState(cfg config.Config) (PendingInitState, error) {
 	raw, err := os.ReadFile(cfg.PendingInitStatePath())
+	if os.IsNotExist(err) {
+		return PendingInitState{}, nil
+	}
 	if err != nil {
-		return PendingInitState{}
+		return PendingInitState{}, err
 	}
 	var st PendingInitState
-	if err := json.Unmarshal(raw, &st); err != nil {
-		return PendingInitState{}
+	if err := json.Unmarshal(raw, &st); err != nil || st.PendingCN == st.PendingGlobal ||
+		(st.PendingCN && st.SeedVersion != "Global") || (st.PendingGlobal && st.SeedVersion != "CN") {
+		return PendingInitState{}, fmt.Errorf("首次更新状态异常，请先核对 pending-init.json")
 	}
-	return st
+	return st, nil
 }
 
 func writePendingInitState(cfg config.Config, st PendingInitState) error {
@@ -42,7 +52,7 @@ func writePendingInitState(cfg config.Config, st PendingInitState) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(cfg.PendingInitStatePath(), b, 0o600)
+	return writeStateFile(cfg.PendingInitStatePath(), b)
 }
 
 func (st PendingInitState) isPending(gameVersion string) bool {
@@ -63,7 +73,10 @@ func (st PendingInitState) seedBranch(cfg config.Config) string {
 }
 
 func clearVersionPending(cfg config.Config, gameVersion string) error {
-	st := readPendingInitState(cfg)
+	st, err := loadPendingInitState(cfg)
+	if err != nil {
+		return err
+	}
 	changed := false
 	if strings.EqualFold(gameVersion, "CN") && st.PendingCN {
 		st.PendingCN = false

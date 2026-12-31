@@ -26,10 +26,19 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run unit tests & vet
-        run: |
-          go test -count=1 ./...
-          go vet ./...
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Go vet
+        run: go vet ./...
+
+      - name: Run Go unit, integration & system tests
+        run: go test -count=1 ./...
+
+      - name: Run frontend contract & preview system tests
+        run: node --test tests/frontend.test.mjs
 
       - name: Install Wails CLI
         run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.10.1

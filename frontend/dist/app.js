@@ -7,9 +7,14 @@ let autoQuitTimer = null;
 let toastTimer = null;
 let debugMode = false;
 let streamerMode = false;
+let streamerOverride = null; // An explicit privacy choice remains active for this session.
 const logEntries = [];
 
 let autoDedupTriggered = false;
+let stateLoaded = false;
+let buttonsBusy = false;
+let refreshError = "";
+let lastUninstallResult = null;
 let wizardMode = "install"; // "install" | "uninstall"
 let wizardStep = 1;
 let wizardInitialized = false;
@@ -94,10 +99,7 @@ function maskAccount(raw) {
 function maskPath(raw) {
   const s = String(raw || "");
   if (!streamerMode || !s) return s;
-  return s.replace(/([A-Za-z]:\\Users\\)([^\\/\s"'<>|]+)/gi, (_, prefix, user) => {
-    const maskedUser = user.length <= 1 ? "*" : user[0] + "***";
-    return prefix + maskedUser;
-  });
+  return "[路径已隐藏]";
 }
 
 function collectKnownAccounts() {
@@ -134,7 +136,16 @@ function maskSensitiveText(raw) {
   }
   text = text.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, (m) => maskAccount(m));
   text = text.replace(/(^|[^\d])(1[3-9]\d{9})(?!\d)/g, (_, lead, phone) => lead + maskAccount(phone));
-  return maskPath(text);
+  // Arbitrary paths may include spaces or account names: hide the rest of that line.
+  text = text.replace(/(?:\b[A-Za-z]:[\\/]|\\\\)[^\r\n]*/g, "[路径已隐藏]");
+  for (const a of (currentStatus?.accounts || [])) {
+    if (a.note) text = text.replace(new RegExp(escapeRegExp(a.note), "gi"), "[备注已隐藏]");
+  }
+  return text;
+}
+
+function displayMessage(level, text) {
+  return streamerMode && level === "err" ? "操作失败，主播模式已隐藏错误详情；关闭主播模式后查看。" : maskSensitiveText(text);
 }
 
 function setMaskedInput(id, rawVal, maskFn, lockHint) {
@@ -180,7 +191,7 @@ function renderLogBox() {
     tSpan.textContent = `[${entry.time}]`;
     const mSpan = document.createElement("span");
     mSpan.className = entry.level === "ok" ? "log-ok" : entry.level === "err" ? "log-err" : "log-info";
-    mSpan.textContent = maskSensitiveText(entry.text);
+    mSpan.textContent = displayMessage(entry.level, entry.text);
     line.appendChild(tSpan);
     line.appendChild(mSpan);
     box.appendChild(line);
@@ -190,6 +201,7 @@ function renderLogBox() {
 
 function setStreamerMode(enabled, persist = true) {
   streamerMode = !!enabled;
+  if (persist) streamerOverride = streamerMode;
   const chk = document.getElementById("cfg-streamerMode");
   if (chk) chk.checked = streamerMode;
 
@@ -197,7 +209,7 @@ function setStreamerMode(enabled, persist = true) {
     currentCfg.streamerMode = streamerMode;
     fillSettingsForm(currentCfg);
   }
-  if (currentStatus && currentCfg) {
+  if (currentStatus && currentCfg && !currentStatus.configError) {
     renderStatus(currentStatus, currentCfg);
   }
   if (wizardState && currentCfg) {
@@ -207,8 +219,25 @@ function setStreamerMode(enabled, persist = true) {
     renderUninstallPreview(uninstallPreview);
   }
   renderLogBox();
-
-  if (persist && window.go && window.go.main && window.go.main.App) {
+  renderSafetyState();
+  if (lastUninstallResult) renderUninstallResult(lastUninstallResult.result, lastUninstallResult.executablePath);
+  if (streamerMode) {
+    hideNoteModal();
+    document.getElementById("note-modal-input").value = "";
+    const noteInput = document.getElementById("add-note-input");
+    noteInput.value = "";
+    document.getElementById("toast-bar").classList.add("hidden");
+    document.getElementById("wiz4-error-box").textContent = "错误详情已隐藏";
+    document.getElementById("about-update-status").textContent = "详细状态已隐藏";
+    document.getElementById("update-progress-text").textContent = "";
+    const preflight = document.getElementById("preflight-result");
+    if (preflight) preflight.textContent = "检查详情已隐藏，请关闭主播模式后重新检查。";
+    document.getElementById("add-wait-status").textContent = "登录等待状态已隐藏";
+    const quick = document.getElementById("quick-banner-text");
+    if (quick) quick.textContent = maskSensitiveText(quick.textContent);
+  }
+  document.getElementById("add-note-input").readOnly = streamerMode;
+  if (persist && window.go && window.go.main && window.go.main.App && !mutationBlockReason()) {
     App().SetStreamerMode(streamerMode).catch(() => {});
   }
 }
@@ -218,7 +247,12 @@ function showGameKillModal(mode, title, descHtml, cancelText, confirmText) {
   document.getElementById("game-kill-modal-title").textContent = title;
   document.getElementById("game-kill-modal-desc").innerHTML = descHtml;
   document.getElementById("btn-kill-modal-cancel").textContent = cancelText || "暂不关闭";
-  document.getElementById("btn-kill-modal-confirm").textContent = confirmText || "强制关闭游戏";
+  const confirmTextEl = document.getElementById("btn-kill-modal-confirm-text");
+  if (confirmTextEl) {
+    confirmTextEl.textContent = confirmText || "强制关闭游戏";
+  } else {
+    document.getElementById("btn-kill-modal-confirm").textContent = confirmText || "强制关闭游戏";
+  }
   document.getElementById("game-kill-modal").classList.remove("hidden");
 }
 
@@ -233,6 +267,11 @@ async function executeForceKillGame() {
   if (btn) btn.disabled = true;
   if (confirmBtn) confirmBtn.disabled = true;
   try {
+    const gps = await App().GetGameProcessStatus();
+    if (!gps || gps.error) {
+      appendLog("err", "无法确认游戏进程状态：" + (gps?.error || "无返回值"));
+      return;
+    }
     const res = await App().ForceKillGame();
     hideGameKillModal();
     if (res) {
@@ -275,7 +314,7 @@ function updateTopbarChrome() {
 function updateSetupBannerVisibility() {
   const banner = document.getElementById("setup-banner");
   if (!banner) return;
-  const needsSetup = currentStatus && !currentStatus.vhdxExists && !currentStatus.volume.ready;
+  const needsSetup = !mutationBlockReason() && currentStatus && !currentStatus.vhdxExists && !currentStatus.volume.ready;
   const shouldShow = !setupBannerDismissed && needsSetup && currentView !== "wizard";
   banner.classList.toggle("hidden", !shouldShow);
 }
@@ -309,6 +348,7 @@ function switchSettingsTab(subTab) {
 }
 
 function openWizard(mode) {
+  if (!requireMutationAllowed()) return;
   if (currentView !== "wizard") {
     lastNonWizardTab = currentView;
   }
@@ -365,6 +405,7 @@ function setWizardStep(step) {
 }
 
 async function refreshInstallWizard() {
+  if (!requireMutationAllowed()) return;
   try {
     currentCfg = await App().GetConfig();
     wizardState = await App().GetInstallWizardState();
@@ -465,7 +506,7 @@ function renderWiz3DiskList() {
       renderWiz3DiskList();
       const input = document.getElementById("wiz3-runtimeDir");
       if (input) {
-        const pathHint = "主播模式已隐藏路径中的用户名，关闭主播模式或点「浏览」可修改";
+        const pathHint = "主播模式已隐藏完整路径，关闭主播模式或点「浏览」可修改";
         setMaskedInput("wiz3-runtimeDir", `${letter}\\Overwatch-Dual`, maskPath, pathHint);
       }
     });
@@ -491,7 +532,7 @@ async function loadWiz3Disks(cfg) {
     wiz3SelectedLetter = pickDefaultDiskLetter(wiz3Disks);
   }
   renderWiz3DiskList();
-  const pathHint = "主播模式已隐藏路径中的用户名，关闭主播模式或点「浏览」可修改";
+  const pathHint = "主播模式已隐藏完整路径，关闭主播模式或点「浏览」可修改";
   const defaultPath = wiz3SelectedLetter ? `${wiz3SelectedLetter}\\Overwatch-Dual` : (curRuntime || "D:\\Overwatch-Dual");
   setMaskedInput("wiz3-runtimeDir", defaultPath, maskPath, pathHint);
 }
@@ -509,7 +550,7 @@ function setWiz4StepState(key, state, statusText) {
 }
 
 async function runWiz4Migration() {
-  if (wiz4Running) return;
+  if (wiz4Running || !requireMutationAllowed()) return;
   wiz4Running = true;
 
   const titleEl = document.getElementById("wiz4-title");
@@ -537,7 +578,7 @@ async function runWiz4Migration() {
     if (barEl) barEl.className = "wiz4-progress-bar err";
     if (titleEl) titleEl.textContent = "迁移未完成";
     if (subEl) subEl.textContent = "请查看下方原因后点击「重试迁移」。";
-    if (errEl) { errEl.classList.remove("hidden"); errEl.textContent = msg || "发生未知错误"; }
+    if (errEl) { errEl.classList.remove("hidden"); errEl.textContent = displayMessage("err", msg || "发生未知错误"); }
     if (retryBtn) retryBtn.classList.remove("hidden");
     if (prevBtn) prevBtn.disabled = false;
     wiz4Running = false;
@@ -550,8 +591,10 @@ async function runWiz4Migration() {
     // 1. Create / Mount VHDX
     setWiz4StepState("vhdx", "active", "等待授权…");
     if (barEl) barEl.style.width = "22%";
+    let freshlySelfTestedReFS = false;
     if (!ws.vhdxReady) {
       const pre = ws.preflight || {};
+      const freshAutoCreate = !pre.vhdxExists && (currentCfg.storageMode || "auto") === "auto";
       const r1 = pre.vhdxExists ? await runOp(() => App().MountVHDX()) : await runOp(() => App().CreateVHDX());
       if (!r1 || !r1.success) {
         const rawMsg = (r1 && r1.message) || "创建或挂载 VHDX 失败";
@@ -560,15 +603,21 @@ async function runWiz4Migration() {
         }
         return failAt("vhdx", rawMsg);
       }
+      // Auto-mode fresh ReFS creation has already completed the full clone self-test.
+      if (mutationBlockReason()) return failAt("vhdx", mutationBlockReason());
+      freshlySelfTestedReFS = freshAutoCreate && currentStatus?.storageMode === "refs";
     }
     setWiz4StepState("vhdx", "done", "已完成");
     if (barEl) barEl.style.width = "45%";
 
     // 2. Storage self-test
     setWiz4StepState("check", "active", "校验中…");
-    const r2 = await runOp(() => App().TestBlockClone());
-    if (!r2 || !r2.success) {
-      return failAt("check", (r2 && r2.message) || "存储自检未通过");
+    if (!freshlySelfTestedReFS) {
+      const r2 = await runOp(() => App().TestBlockClone());
+      if (!r2 || !r2.success) {
+        return failAt("check", (r2 && r2.message) || "存储自检未通过");
+      }
+      if (mutationBlockReason()) return failAt("check", mutationBlockReason());
     }
     setWiz4StepState("check", "done", "已完成");
     if (barEl) barEl.style.width = "68%";
@@ -581,6 +630,7 @@ async function runWiz4Migration() {
       if (!r3 || !r3.success) {
         return failAt("migrate", (r3 && r3.message) || "游戏文件迁移失败");
       }
+      if (mutationBlockReason()) return failAt("migrate", mutationBlockReason());
     }
     setWiz4StepState("migrate", "done", "已完成");
     if (barEl) { barEl.className = "wiz4-progress-bar done"; barEl.style.width = "100%"; }
@@ -605,6 +655,8 @@ function renderWiz5Summary(ws, cfg) {
   const activeDirRaw = `${mountDir}\\Overwatch`;
 
   const codeEl = document.getElementById("wiz5-active-dir-code");
+  const copyBtn = document.getElementById("btn-wiz5-copy-dir");
+  if (copyBtn) copyBtn.disabled = streamerMode;
   if (codeEl) {
     codeEl.textContent = maskPath(activeDirRaw);
     codeEl.dataset.rawValue = activeDirRaw;
@@ -628,22 +680,16 @@ function renderWiz5Summary(ws, cfg) {
   }
 
   renderWiz5AccountsList((currentStatus && currentStatus.accounts) || []);
+  updateWiz5AutoMountShields();
+}
 
-  const amChk = document.getElementById("wiz5-enable-automount");
-  const amLbl = document.getElementById("wiz5-automount-label");
+function updateWiz5AutoMountShields() {
   const am = currentStatus && currentStatus.autoMount;
-  if (amLbl) {
-    if (am && am.enabled && !am.needsUpdate) {
-      amLbl.textContent = "开机自动挂载 VHDX（已开启，无需重复授权）";
-    } else if (am && am.enabled && am.needsUpdate) {
-      amLbl.textContent = "更新开机自动挂载任务路径（程序位置已变更 · 需一次授权）";
-    } else {
-      amLbl.textContent = "开启开机自动挂载 VHDX（重启后静默挂载，日常切服免管理员弹窗 · 需一次授权）";
-    }
-  }
-  if (amChk && am && am.enabled && !am.needsUpdate) {
-    amChk.checked = true;
-  }
+  const needUAC = !am || !am.enabled || am.needsUpdate;
+  const doneIcon = document.getElementById("uac-wiz5-done");
+  const skipIcon = document.getElementById("uac-wiz5-skip");
+  if (doneIcon) doneIcon.classList.toggle("hidden", !needUAC);
+  if (skipIcon) skipIcon.classList.toggle("hidden", !needUAC);
 }
 
 function renderWiz5AccountsList(accounts) {
@@ -666,7 +712,7 @@ function renderWiz5AccountsList(accounts) {
     const isCN = a.region === "CN";
     const onlineDot = a.isCurrent ? `<span class="online-dot" title="当前活动账号"></span>` : "";
     const curTag = a.isCurrent ? `<span class="account-tag is-cur">当前</span>` : "";
-    const noteText = a.note ? ` · ${escapeHtml(a.note)}` : "";
+    const noteText = !streamerMode && a.note ? ` · ${escapeHtml(a.note)}` : "";
     const displayAcc = maskAccount(a.account);
     const regLabel = regionLabel(a.region);
 
@@ -680,8 +726,8 @@ function renderWiz5AccountsList(accounts) {
           </div>
           <div class="account-sub">${escapeHtml(regLabel)}${noteText}</div>
           <div class="account-links">
-            <button type="button" class="btn-link-action" data-act-note title="编辑此账号的备注">备注</button>
-            <button type="button" class="btn-link-action is-danger" data-act-remove title="从账号本删除此账号">删除此账号</button>
+            <button type="button" class="btn-link-action" data-busy-lock data-act-note ${streamerMode ? "hidden disabled" : ""} title="编辑此账号的备注">备注</button>
+            <button type="button" class="btn-link-action is-danger" data-busy-lock data-act-remove title="从账号本删除此账号">删除此账号</button>
           </div>
         </div>
       </div>
@@ -695,8 +741,7 @@ function renderWiz5AccountsList(accounts) {
         ? confirm(`删除此账号 ${maskAccount(a.account)} [${regLabel}]？\n按「确定」同时删除该区服登录信息快照；按「取消」放弃。`)
         : confirm(`确定删除此账号 ${maskAccount(a.account)} [${regLabel}]？`);
       if (!ok) return;
-      await App().RemoveAccount(a.account, a.region, a.hasSnapshot);
-      await refreshAll();
+      await runOp(() => App().RemoveAccount(a.account, a.region, a.hasSnapshot));
     });
 
     box.appendChild(item);
@@ -717,7 +762,7 @@ function renderInstallWizard(ws, cfg, syncInputs) {
   if (loginCard) loginCard.classList.toggle("hidden", wizardStep !== 5);
   if (wizardStep === 5) renderWiz5Summary(ws, cfg);
   if (wizardStep === 3 && syncInputs && cfg) {
-    const pathHint = "主播模式已隐藏路径中的用户名，关闭主播模式或点「浏览」可修改";
+    const pathHint = "主播模式已隐藏完整路径，关闭主播模式或点「浏览」可修改";
     const modeEl = document.getElementById("wiz3-storageMode");
     if (modeEl) modeEl.value = cfg.storageMode || "auto";
     // 若 mountDir 仍是默认派生的 <runtimeDir>\Mount，则留空，确保切换磁盘时自动跟随新目录
@@ -732,7 +777,7 @@ function renderInstallWizard(ws, cfg, syncInputs) {
     if (capEl) capEl.value = cfg.capacityGiB || 200;
   }
   if (wizardStep === 2 && syncInputs && cfg) {
-    const pathHint = "主播模式已隐藏路径中的用户名，关闭主播模式或点「浏览」可修改";
+    const pathHint = "主播模式已隐藏完整路径，关闭主播模式或点「浏览」可修改";
     const pre = (ws && ws.preflight) || {};
     const curLauncher = cfg.launcher || (ws && ws.detectedLauncher) || "";
     const hasCN = !!(cfg.cnSource || (ws && ws.detectedCNSource));
@@ -775,15 +820,34 @@ function updateUninstallBtnState() {
 
   guard.classList.toggle("hidden", !del);
   const anyChecked = s || am || d || del || sn || cf;
-  document.getElementById("btn-run-uninstall").disabled = !anyChecked || (del && !confirmDanger);
+  const canRemoveSnapshots = validSnapshotPlan(uninstallPreview);
+  document.getElementById("uninst-snapshots").disabled = !canRemoveSnapshots || !!mutationBlockReason() || buttonsBusy;
+  document.getElementById("btn-run-uninstall").disabled = !uninstallPreview || !!mutationBlockReason() || buttonsBusy || !anyChecked || (del && !confirmDanger) || (sn && !canRemoveSnapshots);
+  const uacUninst = document.getElementById("uac-run-uninstall");
+  if (uacUninst) {
+    uacUninst.classList.toggle("hidden", !(am || d || del));
+  }
+}
+
+function validSnapshotPlan(preview) {
+  return !!(preview && Number.isInteger(preview.snapshotCount) && preview.snapshotCount >= 0 && typeof preview.snapshotPlan === "string" && preview.snapshotPlan.trim() && !preview.snapshotWarning);
 }
 
 async function refreshUninstallPreview() {
+  uninstallPreview = null;
+  document.getElementById("uninst-confirm-danger").checked = false;
+  updateUninstallBtnState();
   try {
-    uninstallPreview = await App().GetUninstallPreview();
-    renderUninstallPreview(uninstallPreview);
+    const preview = await App().GetUninstallPreview();
+    if (!preview) throw new Error("空卸载预览");
+    uninstallPreview = preview;
+    renderUninstallPreview(preview);
   } catch (e) {
+    uninstallPreview = null;
+    document.getElementById("uninst-preview-grid").textContent = "卸载预览获取失败，请重新刷新。";
     appendLog("err", "获取卸载预览失败：" + e);
+  } finally {
+    updateUninstallBtnState();
   }
 }
 
@@ -804,7 +868,9 @@ function renderUninstallPreview(p) {
     ["开机自动挂载任务", p.autoMountEnabled ? "已开启 (SYSTEM 计划任务)" : "未开启", !p.autoMountEnabled],
     ["受管 VHDX 文件", vhdxSummary, !p.vhdxExists],
     ["文件夹挂载状态", p.mounted ? `已挂载 (${maskedMountDir})` : `未挂载 (${maskedMountDir})`, !p.mounted],
-    ["本地 UnifiedAuth 快照", p.snapshotCount > 0 ? `${p.snapshotCount} 份` : "无", p.snapshotCount === 0],
+    ["本地 UnifiedAuth 快照目录", maskPath(p.snapshotRoot), validSnapshotPlan(p)],
+    ["本地 UnifiedAuth 快照", validSnapshotPlan(p) ? `${p.snapshotCount || 0} 份可清理（其他文件保留）` : "清单无法确认，禁止清理", validSnapshotPlan(p) && p.snapshotCount === 0],
+    ...(p.snapshotWarning ? [["快照预览警告", displayMessage("err", p.snapshotWarning), false]] : []),
     ["本地配置目录", p.configDirExists ? maskedConfigDir : "不存在", !p.configDirExists],
     ["运行中相关进程", procs.length > 0 ? procs.join(", ") : "空闲（已退出）", procs.length === 0],
   ];
@@ -819,11 +885,12 @@ function renderUninstallPreview(p) {
     `移除开机自动挂载计划任务（当前：${p.autoMountEnabled ? "已开启，需要 UAC" : "未开启"}）`;
   document.getElementById("uninst-dismount-label").textContent =
     `安全卸载 VHDX 文件夹 ${maskedMountDir}（需要 UAC，当前：${p.mounted ? "已挂载" : "未挂载"}）`;
-  const fileNames = vhdxFiles.map(f => f.split("\\").pop()).join(" + ");
+  const fileNames = streamerMode ? "文件名已隐藏" : vhdxFiles.map(f => f.split("\\").pop()).join(" + ");
   document.getElementById("uninst-delete-vhdx-label").textContent =
     `永久删除受管 VHDX 文件（${p.vhdxExists ? `${fmtGiB(p.vhdxSizeBytes)}：${fileNames}` : "不存在"}）`;
   document.getElementById("uninst-snapshots-label").textContent =
-    `删除本地 UnifiedAuth（DPAPI）登录态快照（当前 ${p.snapshotCount} 份）`;
+    validSnapshotPlan(p) ? `仅删除已确认的 UnifiedAuth 登录态快照（${p.snapshotCount || 0} 份，保留其他文件）` : "快照清单无效，禁止删除；请刷新预览。";
+  if (!validSnapshotPlan(p)) document.getElementById("uninst-snapshots").checked = false;
   document.getElementById("uninst-config-label").textContent =
     `删除本地配置、账号本与日志（${maskedConfigDir}）`;
   const dangerText = document.getElementById("uninst-danger-text");
@@ -834,6 +901,25 @@ function renderUninstallPreview(p) {
   }
 
   updateUninstallBtnState();
+}
+
+function renderUninstallResult(res, executablePath) {
+  const card = document.getElementById("uninst-result-card");
+  const pill = document.getElementById("uninst-result-pill");
+  const body = document.getElementById("uninst-result-body");
+  card.classList.remove("hidden");
+  pill.textContent = res?.success ? "已完成" : "存在失败项";
+  pill.className = "pill " + (res?.success ? "pill-cn" : "pill-muted");
+  if (streamerMode) {
+    body.textContent = `卸载详情已隐藏：已处理 ${res?.removedItems?.length || 0} 项，已跳过 ${res?.skippedItems?.length || 0} 项，错误 ${res?.errors?.length || 0} 项。`;
+    return;
+  }
+  let html = `<div><strong>${escapeHtml(res?.message || "未知结果")}</strong></div>`;
+  for (const [label, list] of [["已处理", res?.removedItems], ["已跳过", res?.skippedItems], ["错误", res?.errors]]) {
+    if (list?.length) html += `<div style="margin-top:6px;">${label}：</div><ul class="uninst-list">${list.map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`;
+  }
+  if (res?.success && executablePath) html += `<div style="margin-top:8px;">如需彻底移除本程序，关闭窗口后手动删除可执行文件即可：<br/><code>${escapeHtml(executablePath)}</code></div>`;
+  body.innerHTML = html;
 }
 
 function setDebugMode(enabled, persist = true) {
@@ -850,7 +936,7 @@ function setDebugMode(enabled, persist = true) {
       panel.classList.add("hidden");
     }
   }
-  if (persist && window.go && window.go.main && window.go.main.App) {
+  if (persist && window.go && window.go.main && window.go.main.App && !mutationBlockReason()) {
     App().SetDebugMode(debugMode).catch(() => {});
   }
 }
@@ -860,7 +946,7 @@ function showToast(level, text) {
   const txt = document.getElementById("toast-text");
   if (!bar || !txt) return;
   bar.className = "banner toast-bar " + (level === "ok" ? "toast-ok" : level === "err" ? "toast-err" : "toast-info");
-  txt.textContent = maskSensitiveText(text);
+  txt.textContent = displayMessage(level, text);
   if (toastTimer) clearTimeout(toastTimer);
   if (level !== "err") {
     toastTimer = setTimeout(() => { bar.classList.add("hidden"); }, 6000);
@@ -881,7 +967,7 @@ function appendLog(level, text, timeStr) {
     tSpan.textContent = `[${ts}]`;
     const mSpan = document.createElement("span");
     mSpan.className = level === "ok" ? "log-ok" : level === "err" ? "log-err" : "log-info";
-    mSpan.textContent = maskSensitiveText(text);
+    mSpan.textContent = displayMessage(level, text);
     line.appendChild(tSpan);
     line.appendChild(mSpan);
     box.appendChild(line);
@@ -903,29 +989,111 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-function setButtonsBusy(busy) {
+function mutationBlockReason() {
+  if (currentStatus?.configError) return "配置读取失败。请修复配置文件后重新打开程序。";
+  if (currentStatus?.accountBookError) return "账号本读取失败。请修复账号本后刷新状态。";
+  if (!stateLoaded) return "状态尚未成功读取，请刷新状态。";
+  return "";
+}
+
+function requireMutationAllowed() {
+  const reason = mutationBlockReason();
+  if (!reason) return true;
+  showToast("info", reason);
+  return false;
+}
+
+function renderSafetyState() {
+  const banner = document.getElementById("safety-banner");
+  const text = document.getElementById("safety-banner-text");
+  const reason = mutationBlockReason();
+  if (banner) banner.classList.toggle("hidden", !reason);
+  if (text && reason) {
+    const detail = currentStatus?.configError || currentStatus?.accountBookError || refreshError;
+    text.textContent = reason + (!streamerMode && detail ? " " + detail : "") + " 安装、切换及去重等写入操作已暂停。";
+  }
+  syncOperationButtons();
+  updateSetupBannerVisibility();
+}
+
+function syncOperationButtons() {
   const ids = [
     "btn-switch-cn", "btn-switch-global", "btn-save-cur-snap-settings",
     "btn-mount-quick", "btn-mount-inline", "btn-close-bnet", "btn-create-vhdx",
-    "btn-test-clone", "btn-migrate"
+    "btn-test-clone", "btn-migrate", "btn-toggle-add", "btn-wiz5-add-account",
+    "btn-settings-install-wizard", "btn-settings-uninstall-wizard", "btn-shortcuts-quick",
+    "btn-wiz5-launch-bnet", "btn-wiz5-skip", "btn-wiz5-done", "btn-wiz4-retry",
+    "btn-wait-login", "btn-open-wizard-banner", "btn-wiz-welcome-start"
   ];
+  const blocked = buttonsBusy || !!mutationBlockReason();
   for (const id of ids) {
     const el = document.getElementById(id);
-    if (el) el.disabled = busy;
+    if (el) el.disabled = blocked;
   }
-  document.querySelectorAll("[data-busy-lock]").forEach(el => { el.disabled = busy; });
+  document.querySelectorAll("[data-busy-lock], #settings-form button[type=submit]").forEach(el => {
+    el.disabled = blocked || el.dataset.requiresCurrent === "false" || (streamerMode && el.hasAttribute("data-act-note")) ||
+      ((el.id === "btn-dedup-deploy" || el.id === "btn-dedup-banner") && currentStatus?.storageMode === "diff");
+  });
+  updateUninstallBtnState();
+}
+
+function setButtonsBusy(busy) {
+  buttonsBusy = !!busy;
+  syncOperationButtons();
 }
 
 async function refreshAll() {
+  stateLoaded = false;
+  refreshError = "";
+  syncOperationButtons();
   try {
-    currentCfg = await App().GetConfig();
-    streamerMode = !!(currentCfg && currentCfg.streamerMode);
-    currentStatus = await App().GetStatus();
-    renderStatus(currentStatus, currentCfg);
-    fillSettingsForm(currentCfg);
+    const cfg = await App().GetConfig();
+    if (!cfg) throw new Error("配置返回为空");
+    streamerMode = streamerOverride ?? !!cfg.streamerMode;
+    cfg.streamerMode = streamerMode;
+    currentCfg = cfg;
+    const status = await App().GetStatus();
+    if (!status) throw new Error("状态返回为空");
+    currentStatus = status;
+    // Error-only responses from GetStatus are intentionally incomplete. Never treat them as first-run defaults.
+    if (status.configError) {
+      fillSettingsForm(cfg);
+      renderAccountsTable([]);
+      renderWiz5AccountsList([]);
+      document.getElementById("season-banner").classList.add("hidden");
+      return false;
+    }
+    renderStatus(status, cfg);
+    fillSettingsForm(cfg);
+    stateLoaded = true;
+    return !status.accountBookError;
   } catch (e) {
+    refreshError = String(e);
+    stateLoaded = false;
     appendLog("err", "刷新状态失败：" + e);
+    return false;
+  } finally {
+    renderSafetyState();
   }
+}
+
+function switchRequiresUAC(st, targetGameVersion) {
+  if (!st) return false;
+  const noLaunch = !!document.getElementById("chk-nolaunch")?.checked;
+  if (!noLaunch && st.vhdxExists && st.volume && !st.volume.ready) {
+    return true;
+  }
+  if (st.storageMode === "diff" && st.dualMigrated && st.activeMode !== targetGameVersion) {
+    return true;
+  }
+  return false;
+}
+
+function updateSwitchUACShields() {
+  const cnIcon = document.getElementById("uac-hero-cn");
+  const glIcon = document.getElementById("uac-hero-global");
+  if (cnIcon) cnIcon.classList.toggle("hidden", !switchRequiresUAC(currentStatus, "CN"));
+  if (glIcon) glIcon.classList.toggle("hidden", !switchRequiresUAC(currentStatus, "Global"));
 }
 
 function renderStatus(st, cfg) {
@@ -949,11 +1117,14 @@ function renderStatus(st, cfg) {
     pill.title = `${modeTag} · ${maskPath(mountDir)}`;
   }
 
-  // Hero active highlight
+  // Hero active highlight & dynamic UAC shields
   const btnCN = document.getElementById("btn-switch-cn");
   const btnGlobal = document.getElementById("btn-switch-global");
   if (btnCN) btnCN.classList.toggle("is-active", st.activeMode === "CN");
   if (btnGlobal) btnGlobal.classList.toggle("is-active", st.activeMode === "Global");
+  updateSwitchUACShields();
+  const uacMigrate = document.getElementById("uac-btn-migrate");
+  if (uacMigrate) uacMigrate.classList.toggle("hidden", !isDiff);
 
   const procs = st.runningProcesses || [];
   const procNames = [...new Set(procs.map(p => p.name))];
@@ -969,12 +1140,12 @@ function renderStatus(st, cfg) {
     mountInlineBtn.title = maskPath(st.volume.ready ? st.volume.mountPath : mountDir);
   }
 
-  // Hero descriptions
+  // Hero descriptions (track last logged-in account per version)
   document.getElementById("hero-cn-desc").textContent =
-    cfg.cnAccount ? maskAccount(cfg.cnAccount) : "未设默认";
+    cfg.cnAccount ? maskAccount(cfg.cnAccount) : "尚无上次登录账号";
   const globalRegText = regionLabel(cfg.globalRegion) || "国际服";
   document.getElementById("hero-global-desc").textContent =
-    `${globalRegText} · ${cfg.globalAccount ? maskAccount(cfg.globalAccount) : "未设默认"}`;
+    `${globalRegText} · ${cfg.globalAccount ? maskAccount(cfg.globalAccount) : "尚无上次登录账号"}`;
 
   renderAccountsTable(st.accounts || []);
   renderWiz5AccountsList(st.accounts || []);
@@ -989,23 +1160,23 @@ function renderStatus(st, cfg) {
   if (btnDedupDeploy) btnDedupDeploy.disabled = isDiff;
   if (sd && sd.ready) {
     const lastInfo = sd.lastDedupSeason
-      ? `上次去重：${sd.lastDedupSeason} 赛季（${sd.lastDedupTime ? new Date(sd.lastDedupTime).toLocaleString() : ""}，重新共享 ${fmtGiB(sd.lastDedupBytes)}）`
+      ? `上次去重：${sd.lastDedupSeason} 赛季（${sd.lastDedupTime ? new Date(sd.lastDedupTime).toLocaleString() : ""}，处理文件逻辑大小 ${fmtGiB(sd.lastDedupBytes)}）`
       : "尚未执行过块克隆去重";
     if (sDesc) {
-      sDesc.textContent = `国服 ${sd.cnVersion} (前两位 ${sd.cnSeason}) / 国际服 ${sd.globalVersion} (前两位 ${sd.globalSeason}) · ${sd.message} · ${lastInfo}`;
+      sDesc.textContent = `国服 ${sd.cnVersion} (前两位 ${sd.cnSeason}) / 国际服 ${sd.globalVersion} (前两位 ${sd.globalSeason}) · ${maskSensitiveText(sd.message)} · ${lastInfo}`;
     }
     const diskFreeBytes = st.hostFreeBytes || (st.volume && st.volume.freeBytes) || 0;
     const lowDiskSpace = diskFreeBytes > 0 && diskFreeBytes < 100 * 1024 ** 3;
     if (sd.needsDedup && lowDiskSpace) {
       sBanner.classList.remove("hidden");
       document.getElementById("season-banner-text").textContent =
-        `${sd.message}（当前磁盘剩余 ${fmtGiB(diskFreeBytes)}，小于 100 GiB）`;
+        `${maskSensitiveText(sd.message)}（当前磁盘剩余 ${fmtGiB(diskFreeBytes)}，小于 100 GiB）`;
     } else {
       sBanner.classList.add("hidden");
     }
   } else {
     sBanner.classList.add("hidden");
-    if (sDesc && sd && sd.message) sDesc.textContent = sd.message;
+    if (sDesc && sd && sd.message) sDesc.textContent = maskSensitiveText(sd.message);
   }
 
   // Elevated main-process advisory banner
@@ -1016,6 +1187,7 @@ function renderStatus(st, cfg) {
 
   // Auto-mount Scheduled Task card in Settings -> Storage & Tools
   renderAutoMountCard(st.autoMount);
+  updateWiz5AutoMountShields();
 
   updateSetupBannerVisibility();
 }
@@ -1075,11 +1247,15 @@ function renderAccountsTable(accounts) {
     const isCN = a.region === "CN";
     const onlineDot = a.isCurrent ? `<span class="online-dot" title="当前活动账号"></span>` : "";
     const curTag = a.isCurrent ? `<span class="account-tag is-cur">当前</span>` : "";
-    const defTag = a.isDefaultForRegion ? `<span class="account-tag is-def">${a.gameVersion === "CN" ? "国服默认" : "国际默认"}</span>` : "";
-    const noteText = a.note ? ` · ${escapeHtml(a.note)}` : "";
+    const defTag = a.isDefaultForRegion ? `<span class="account-tag is-def">${a.gameVersion === "CN" ? "上次国服" : "上次国际"}</span>` : "";
+    const noteText = !streamerMode && a.note ? ` · ${escapeHtml(a.note)}` : "";
 
     const displayAcc = maskAccount(a.account);
     const regLabel = regionLabel(a.region);
+    const rowNeedsUAC = switchRequiresUAC(currentStatus, a.gameVersion);
+    const uacSvg = rowNeedsUAC
+      ? `<svg class="uac-shield-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg>`
+      : "";
     item.innerHTML = `
       <div class="account-identity">
         <div class="region-badge ${isCN ? "is-cn" : "is-global"}">${escapeHtml(regLabel)}${onlineDot}</div>
@@ -1090,14 +1266,14 @@ function renderAccountsTable(accounts) {
           </div>
           <div class="account-sub">${escapeHtml(regLabel)}${noteText}</div>
           <div class="account-links">
-            <button type="button" class="btn-link-action" data-busy-lock data-act-snap title="保存或更新此账号的登录信息快照">更新登录信息</button>
-            <button type="button" class="btn-link-action" data-act-note title="编辑此账号的备注">备注</button>
-            <button type="button" class="btn-link-action" data-act-shortcut title="在桌面创建此账号的一键快捷方式">创建桌面快捷方式</button>
-            <button type="button" class="btn-link-action is-danger" data-act-remove title="从账号本删除此账号">删除此账号</button>
+            <button type="button" class="btn-link-action" data-busy-lock data-act-snap data-requires-current="${!!a.isCurrent}" ${a.isCurrent ? "" : "disabled"} title="${a.isCurrent ? "保存或更新此账号的登录信息快照" : "只能更新当前登录的账号"}">更新登录信息</button>
+            <button type="button" class="btn-link-action" data-busy-lock data-act-note ${streamerMode ? "hidden disabled" : ""} title="编辑此账号的备注">备注</button>
+            <button type="button" class="btn-link-action" data-busy-lock data-act-shortcut title="在桌面创建此账号的一键快捷方式">创建桌面快捷方式</button>
+            <button type="button" class="btn-link-action is-danger" data-busy-lock data-act-remove title="从账号本删除此账号">删除此账号</button>
           </div>
         </div>
       </div>
-      <button type="button" class="btn btn-primary btn-sm account-switch-btn" data-busy-lock data-act-switch>启动</button>
+      <button type="button" class="btn btn-primary btn-sm account-switch-btn" data-busy-lock data-act-switch>${uacSvg}<span>启动</span></button>
     `;
 
     item.querySelector("[data-act-switch]").addEventListener("click", () => {
@@ -1105,22 +1281,21 @@ function renderAccountsTable(accounts) {
       runOp(() => App().SwitchAccount(a.account, a.region, noLaunch));
     });
     item.querySelector("[data-act-snap]").addEventListener("click", () => {
+      if (!a.isCurrent || !currentStatus?.accounts?.some(row => row.isCurrent && row.account === a.account && row.region === a.region)) return;
       runOp(() => App().SaveAccountSnapshot(a.account, a.region, true));
     });
     item.querySelector("[data-act-note]").addEventListener("click", () => {
       openNoteModal(a.account, a.region, regLabel, a.note || "");
     });
     item.querySelector("[data-act-shortcut]").addEventListener("click", async () => {
-      const res = await App().CreateAccountShortcut(a.account, a.region, a.note || "");
-      if (!res.success) appendLog("err", res.message);
+      await runOp(() => App().CreateAccountShortcut(a.account, a.region, streamerMode ? "" : (a.note || "")));
     });
     item.querySelector("[data-act-remove]").addEventListener("click", async () => {
       const ok = a.hasSnapshot
         ? confirm(`删除此账号 ${maskAccount(a.account)} [${regLabel}]？\n按「确定」同时删除该区服登录信息快照；按「取消」放弃。`)
         : confirm(`确定删除此账号 ${maskAccount(a.account)} [${regLabel}]？`);
       if (!ok) return;
-      await App().RemoveAccount(a.account, a.region, a.hasSnapshot);
-      await refreshAll();
+      await runOp(() => App().RemoveAccount(a.account, a.region, a.hasSnapshot));
     });
 
     box.appendChild(item);
@@ -1128,6 +1303,7 @@ function renderAccountsTable(accounts) {
 }
 
 function openNoteModal(account, region, regLabel, currentNote) {
+  if (streamerMode || !requireMutationAllowed()) return;
   editingNoteTarget = { account, region, regLabel };
   document.getElementById("note-modal-target").textContent = `${maskAccount(account)} [${regLabel}]`;
   const input = document.getElementById("note-modal-input");
@@ -1142,7 +1318,7 @@ function hideNoteModal() {
 }
 
 async function saveNoteModal() {
-  if (!editingNoteTarget) return;
+  if (!editingNoteTarget || streamerMode || !requireMutationAllowed()) return;
   const { account, region } = editingNoteTarget;
   const note = document.getElementById("note-modal-input").value.trim();
   const saveBtn = document.getElementById("btn-note-modal-save");
@@ -1182,11 +1358,11 @@ function renderSnapshotsTable(snapshots) {
           <span class="pill ${s.region === "CN" ? "pill-cn" : "pill-global"}">${escapeHtml(regLabel)}</span>
         </div>
       </div>
-      <div class="snap-card-sub">凭证: ${s.unifiedAuthValueCount} 个 (${escapeHtml((s.uniqueIds || []).join(", ") || "无")}) · ${escapeHtml(localTime)}</div>
+      <div class="snap-card-sub">凭证: ${s.unifiedAuthValueCount} 个 (${streamerMode ? "标识已隐藏" : escapeHtml((s.uniqueIds || []).join(", ") || "无")}) · ${escapeHtml(localTime)}</div>
       <div class="snap-card-actions">
         <button type="button" class="btn btn-secondary btn-xs" data-busy-lock data-restore-merge>合并恢复</button>
         <button type="button" class="btn btn-warn btn-xs" data-busy-lock data-restore-replace>覆盖恢复</button>
-        <button type="button" class="btn btn-danger btn-xs" data-remove-snap>删除</button>
+        <button type="button" class="btn btn-danger btn-xs" data-busy-lock data-remove-snap>删除</button>
       </div>
     `;
     item.querySelector("[data-restore-merge]").addEventListener("click", () => runOp(() => App().RestoreSnapshot(s.account, s.region, false)));
@@ -1197,8 +1373,7 @@ function renderSnapshotsTable(snapshots) {
     });
     item.querySelector("[data-remove-snap]").addEventListener("click", async () => {
       if (confirm(`确定删除 ${maskAccount(s.account)} [${regLabel}] 的本地快照？`)) {
-        await App().RemoveSnapshot(s.account, s.region);
-        await refreshAll();
+        await runOp(() => App().RemoveSnapshot(s.account, s.region));
       }
     });
     table.appendChild(item);
@@ -1206,8 +1381,7 @@ function renderSnapshotsTable(snapshots) {
 }
 
 function fillSettingsForm(cfg) {
-  const pathHint = "主播模式已隐藏路径中的用户名，关闭主播模式或点「浏览」可修改";
-  const accHint = "主播模式已打码保护，关闭主播模式后可编辑";
+  const pathHint = "主播模式已隐藏完整路径，关闭主播模式或点「浏览」可修改";
   document.getElementById("cfg-storageMode").value = cfg.storageMode || "auto";
   setMaskedInput("cfg-runtimeDir", cfg.runtimeDir || "", maskPath, pathHint);
   setMaskedInput("cfg-mountDir", effectiveMountDir(cfg), maskPath, pathHint);
@@ -1230,8 +1404,6 @@ function fillSettingsForm(cfg) {
   if (chkAutoUpdate) chkAutoUpdate.checked = cfg.autoCheckUpdate !== false;
   const inpMirror = document.getElementById("cfg-updateMirror");
   if (inpMirror) inpMirror.value = cfg.updateMirror || "";
-  setMaskedInput("cfg-cnAccount", cfg.cnAccount || "", maskAccount, accHint);
-  setMaskedInput("cfg-globalAccount", cfg.globalAccount || "", maskAccount, accHint);
   document.getElementById("cfg-cnLanguage").value = cfg.cnLanguage || "";
   document.getElementById("cfg-globalLanguage").value = cfg.globalLanguage || "";
   setMaskedInput("cfg-battleNetConfigPath", cfg.battleNetConfigPath || "", maskPath, pathHint);
@@ -1239,9 +1411,11 @@ function fillSettingsForm(cfg) {
 }
 
 async function runOp(fn) {
+  if (!requireMutationAllowed() || buttonsBusy) return { success: false, message: mutationBlockReason() || "操作正在进行" };
   setButtonsBusy(true);
   try {
     const res = await fn();
+    if (res?.success === false && res.message) showToast("err", res.message);
     await refreshAll();
     return res;
   } catch (e) {
@@ -1351,6 +1525,7 @@ function setupEvents() {
   const btnWiz2Next = document.getElementById("btn-wiz2-next");
   if (btnWiz2Next) {
     btnWiz2Next.addEventListener("click", async () => {
+      if (!requireMutationAllowed()) return;
       const launcher = getMaskedInputValue("wiz2-launcher").trim();
       const gameDir = getMaskedInputValue("wiz2-gameDir").trim();
       if (!launcher) {
@@ -1395,7 +1570,7 @@ function setupEvents() {
         showToast("err", "保存失败：" + res.message);
         return;
       }
-      await refreshAll();
+      if (!(await refreshAll())) return;
       wizardStep = 3;
       renderInstallWizard(wizardState, currentCfg, true);
       await loadWiz3Disks(currentCfg);
@@ -1410,6 +1585,7 @@ function setupEvents() {
   const btnWiz3Next = document.getElementById("btn-wiz3-next");
   if (btnWiz3Next) {
     btnWiz3Next.addEventListener("click", async () => {
+      if (!requireMutationAllowed()) return;
       const runtimeDir = getMaskedInputValue("wiz3-runtimeDir").trim();
       if (!runtimeDir) {
         showToast("info", "请选择或填写安装位置");
@@ -1429,7 +1605,7 @@ function setupEvents() {
         showToast("err", "保存失败：" + res.message);
         return;
       }
-      await refreshAll();
+      if (!(await refreshAll())) return;
       wizardStep = 4;
       renderInstallWizard(wizardState, currentCfg, false);
       runWiz4Migration();
@@ -1461,7 +1637,7 @@ function setupEvents() {
     btnWiz5CopyDir.addEventListener("click", async () => {
       const codeEl = document.getElementById("wiz5-active-dir-code");
       const txt = (codeEl && (codeEl.dataset.rawValue || codeEl.textContent)) || "";
-      if (!txt) return;
+      if (!txt || streamerMode) return;
       try {
         await navigator.clipboard.writeText(txt);
         showToast("ok", "已复制游戏目录路径：" + maskPath(txt));
@@ -1471,7 +1647,7 @@ function setupEvents() {
   const btnWiz5LaunchBnet = document.getElementById("btn-wiz5-launch-bnet");
   if (btnWiz5LaunchBnet) {
     btnWiz5LaunchBnet.addEventListener("click", async () => {
-      const res = await App().LaunchBattleNet();
+      const res = await runOp(() => App().LaunchBattleNet());
       if (!res.success) {
         appendLog("err", res.message);
         showToast("err", res.message);
@@ -1498,6 +1674,7 @@ function setupEvents() {
         t.classList.toggle("active", t === tab);
       });
       renderWiz5AccountsList((currentStatus && currentStatus.accounts) || []);
+      syncOperationButtons();
     });
   });
 
@@ -1514,17 +1691,17 @@ function setupEvents() {
     btnWiz5Prev.addEventListener("click", () => setWizardStep(4));
   }
   const finishWizard = async () => {
+    if (!requireMutationAllowed()) return;
     const createShortcuts = !!document.getElementById("wiz5-create-shortcuts")?.checked;
     if (createShortcuts && typeof App().CreateDesktopShortcuts === "function") {
       try {
-        await App().CreateDesktopShortcuts();
+        await runOp(() => App().CreateDesktopShortcuts());
       } catch (e) {
         appendLog("err", "创建桌面快捷方式失败：" + e);
       }
     }
-    const wantAutoMount = !!document.getElementById("wiz5-enable-automount")?.checked;
     const am = currentStatus && currentStatus.autoMount;
-    const needAutoMountApply = wantAutoMount && (!am || !am.enabled || am.needsUpdate);
+    const needAutoMountApply = !am || !am.enabled || am.needsUpdate;
     if (needAutoMountApply && typeof App().EnableAutoMountTask === "function") {
       try {
         const amRes = await runOp(() => App().EnableAutoMountTask());
@@ -1537,18 +1714,9 @@ function setupEvents() {
         appendLog("err", "配置开机自动挂载失败：" + e);
       }
     }
-    await refreshAll();
+    if (!(await refreshAll())) return;
     switchTab("switch");
-    // 仅在 ReFS 双服已就绪、无待初始化占位、且确实需要去重时，才在后台静默去重
-    const isDiff = (currentStatus && currentStatus.storageMode === "diff") || (wizardState && wizardState.storageMode === "diff");
-    const hasPending = !!(wizardState && (wizardState.pendingCN || wizardState.pendingGlobal));
-    const needsDedup = !!(currentStatus && currentStatus.seasonDedup && currentStatus.seasonDedup.needsDedup);
-    const dedupFn = App().DeduplicateSeasonFilesAuto || App().DeduplicateSeasonFiles;
-    if (!isDiff && !hasPending && needsDedup && typeof dedupFn === "function") {
-      Promise.resolve(dedupFn.call(App())).then(() => refreshAll()).catch((e) => {
-        appendLog("info", "后台自动去重已跳过：" + e);
-      });
-    }
+    await maybeAutoDedup();
   };
   const btnWiz5Skip = document.getElementById("btn-wiz5-skip");
   if (btnWiz5Skip) btnWiz5Skip.addEventListener("click", finishWizard);
@@ -1567,7 +1735,7 @@ function setupEvents() {
     document.getElementById("uninst-automount").checked = am;
     document.getElementById("uninst-dismount").checked = d;
     document.getElementById("uninst-delete-vhdx").checked = del;
-    document.getElementById("uninst-snapshots").checked = sn;
+    document.getElementById("uninst-snapshots").checked = sn && validSnapshotPlan(uninstallPreview);
     document.getElementById("uninst-config").checked = cf;
     document.getElementById("uninst-confirm-danger").checked = false;
     updateUninstallBtnState();
@@ -1598,46 +1766,37 @@ function setupEvents() {
   });
 
   document.getElementById("btn-run-uninstall").addEventListener("click", async () => {
+    if (!requireMutationAllowed() || !uninstallPreview || document.getElementById("btn-run-uninstall").disabled) return;
     const opts = {
       removeShortcuts: document.getElementById("uninst-shortcuts").checked,
       removeAutoMount: document.getElementById("uninst-automount").checked,
       dismountVHDX: document.getElementById("uninst-dismount").checked,
       deleteVHDX: document.getElementById("uninst-delete-vhdx").checked,
       removeSnapshots: document.getElementById("uninst-snapshots").checked,
+      snapshotPlan: uninstallPreview.snapshotPlan || "",
       removeConfig: document.getElementById("uninst-config").checked,
     };
+    if (opts.removeSnapshots && !validSnapshotPlan(uninstallPreview)) return;
+    if (opts.deleteVHDX && !document.getElementById("uninst-confirm-danger").checked) return;
     const isDiffUninst = uninstallPreview && uninstallPreview.storageMode === "diff";
     const summary = [];
     if (opts.removeShortcuts) summary.push("• 删除桌面快捷方式");
     if (opts.removeAutoMount) summary.push("• 移除开机自动挂载计划任务");
     if (opts.dismountVHDX) summary.push(`• 安全卸载 ${isDiffUninst ? "差分" : "ReFS"} VHDX 文件夹`);
     if (opts.deleteVHDX) summary.push(`• 永久删除受管 VHDX 文件（不可撤销！）`);
-    if (opts.removeSnapshots) summary.push("• 删除本地 UnifiedAuth 快照");
+    if (opts.removeSnapshots) summary.push(`• 仅删除预览确认的 UnifiedAuth 快照（${uninstallPreview.snapshotCount || 0} 份）`);
     if (opts.removeConfig) summary.push("• 删除本地配置与账号本");
     if (!confirm("即将执行以下卸载/清理操作：\n\n" + summary.join("\n") + "\n\n确定继续吗？")) return;
 
+    const executablePath = uninstallPreview.executablePath;
+    const hideDetails = streamerMode;
     const res = await runOp(() => App().RunUninstall(opts));
-    const card = document.getElementById("uninst-result-card");
-    const pill = document.getElementById("uninst-result-pill");
-    const body = document.getElementById("uninst-result-body");
-    card.classList.remove("hidden");
-    pill.textContent = res && res.success ? "已完成" : "存在失败项";
-    pill.className = "pill " + (res && res.success ? "pill-cn" : "pill-muted");
-
-    let html = `<div><strong>${escapeHtml(res ? res.message : "未知结果")}</strong></div>`;
-    if (res && res.removedItems && res.removedItems.length > 0) {
-      html += `<div style="margin-top:8px;color:var(--ok);">已处理：</div><ul class="uninst-list">${res.removedItems.map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`;
+    if (hideDetails && !streamerMode) {
+      streamerOverride = true;
+      setStreamerMode(true, false);
     }
-    if (res && res.skippedItems && res.skippedItems.length > 0) {
-      html += `<div style="margin-top:6px;">已跳过：</div><ul class="uninst-list">${res.skippedItems.map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`;
-    }
-    if (res && res.errors && res.errors.length > 0) {
-      html += `<div style="margin-top:6px;color:var(--err);">错误：</div><ul class="uninst-list">${res.errors.map(x => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`;
-    }
-    if (uninstallPreview && uninstallPreview.executablePath) {
-      html += `<div style="margin-top:8px;">如需彻底移除本程序，关闭窗口后手动删除可执行文件即可：<br/><code>${escapeHtml(maskPath(uninstallPreview.executablePath))}</code></div>`;
-    }
-    body.innerHTML = html;
+    lastUninstallResult = { result: res, executablePath };
+    renderUninstallResult(res, executablePath);
     document.getElementById("uninst-confirm-danger").checked = false;
     await refreshUninstallPreview();
   });
@@ -1659,7 +1818,7 @@ function setupEvents() {
   });
   document.getElementById("btn-copy-log").addEventListener("click", async () => {
     try {
-      const lines = logEntries.map(e => `[${e.time}] [${e.level}] ${maskSensitiveText(e.text)}`);
+      const lines = logEntries.map(e => `[${e.time}] [${e.level}] ${displayMessage(e.level, e.text)}`);
       await navigator.clipboard.writeText(lines.join("\n"));
       showToast("ok", "已复制 Debug 日志到剪贴板");
     } catch {}
@@ -1673,6 +1832,7 @@ function setupEvents() {
       pill.classList.add("active");
       selectedRegionFilter = pill.dataset.region;
       if (currentStatus) renderAccountsTable(currentStatus.accounts || []);
+      syncOperationButtons();
     });
   });
 
@@ -1682,6 +1842,10 @@ function setupEvents() {
   document.getElementById("btn-force-kill-game").addEventListener("click", async () => {
     try {
       const gps = await App().GetGameProcessStatus();
+      if (!gps || gps.error) {
+        appendLog("err", "无法确认游戏进程状态：" + (gps?.error || "无返回值"));
+        return;
+      }
       if (!gps.overwatchRunning && !gps.neacLoaderRunning) {
         showToast("info", "当前未检测到运行中的游戏（Overwatch.exe）或 NeacLoader.exe 进程");
         return;
@@ -1705,6 +1869,11 @@ function setupEvents() {
   document.getElementById("btn-kill-modal-confirm").addEventListener("click", executeForceKillGame);
 
   // Quick CN / Global switch
+  document.getElementById("chk-nolaunch").addEventListener("change", () => {
+    updateSwitchUACShields();
+    if (currentStatus) renderAccountsTable(currentStatus.accounts || []);
+    syncOperationButtons();
+  });
   document.getElementById("btn-switch-cn").addEventListener("click", () => {
     const noLaunch = document.getElementById("chk-nolaunch").checked;
     runOp(() => App().SwitchRegion("CN", noLaunch));
@@ -1759,12 +1928,14 @@ function setupEvents() {
   };
 
   const openAddAccountModal = (preferredRegion) => {
+    if (!requireMutationAllowed()) return;
     if (!waitingForLogin) {
       const reg = (preferredRegion && preferredRegion !== "ALL")
         ? preferredRegion
         : (selectedRegionFilter && selectedRegionFilter !== "ALL" ? selectedRegionFilter : "");
       if (reg) setAddRegion(reg);
       addNoteInput.value = "";
+      addNoteInput.readOnly = streamerMode;
       setAddWaitingUI(false);
     }
     addModal.classList.remove("hidden");
@@ -1782,9 +1953,17 @@ function setupEvents() {
   window.__onAddLoginWaitDone = async (payload) => {
     const noteToSave = pendingAddNote;
     pendingAddNote = "";
-    if (payload && payload.found && noteToSave && payload.account && payload.region) {
+    if (payload?.error) {
+      setAddWaitingUI(false);
+      appendLog("err", "收录登录账号失败：" + payload.error);
+      addWaitStatus.textContent = displayMessage("err", payload.error);
+      addWaitStatus.classList.remove("hidden");
+      return;
+    }
+    if (payload && payload.found && noteToSave && payload.account && payload.region && !streamerMode && !mutationBlockReason()) {
       try {
-        await App().UpdateAccountNote(payload.account, payload.region, noteToSave);
+        const res = await App().UpdateAccountNote(payload.account, payload.region, noteToSave);
+        if (!res?.success) appendLog("err", "保存备注失败：" + (res?.message || "未知错误"));
       } catch (e) {
         appendLog("err", `保存备注失败：${e}`);
       }
@@ -1819,17 +1998,20 @@ function setupEvents() {
     }
   });
   waitLoginBtn.addEventListener("click", async () => {
-    pendingAddNote = addNoteInput.value.trim();
+    if (!requireMutationAllowed() || waitingForLogin || buttonsBusy) return;
+    pendingAddNote = streamerMode ? "" : addNoteInput.value.trim();
     setAddWaitingUI(true);
     setButtonsBusy(true);
-    const res = await App().LaunchAndWaitForLogin(selectedAddRegion);
+    let res;
+    try { res = await App().LaunchAndWaitForLogin(selectedAddRegion); }
+    catch (e) { res = { success: false, message: String(e) }; }
     if (!res.success) {
       pendingAddNote = "";
       appendLog("err", res.message);
       setAddWaitingUI(false);
       setButtonsBusy(false);
     } else {
-      addWaitStatus.textContent = res.message || "已启动战网，正在等待新账号登录…";
+      addWaitStatus.textContent = maskSensitiveText(res.message || "已启动战网，正在等待新账号登录…");
       showToast("info", res.message);
     }
   });
@@ -1882,6 +2064,7 @@ function setupEvents() {
 
   document.getElementById("settings-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (!requireMutationAllowed() || buttonsBusy) return;
     const next = {
       storageMode: document.getElementById("cfg-storageMode").value || "auto",
       runtimeDir: getMaskedInputValue("cfg-runtimeDir"),
@@ -1908,8 +2091,8 @@ function setupEvents() {
       lastDedupTime: currentCfg ? currentCfg.lastDedupTime : "",
       lastDedupBytes: currentCfg ? currentCfg.lastDedupBytes : 0,
       lastActiveMode: currentCfg ? (currentCfg.lastActiveMode || "") : "",
-      cnAccount: getMaskedInputValue("cfg-cnAccount"),
-      globalAccount: getMaskedInputValue("cfg-globalAccount"),
+      cnAccount: currentCfg ? (currentCfg.cnAccount || "") : "",
+      globalAccount: currentCfg ? (currentCfg.globalAccount || "") : "",
       cnLanguage: document.getElementById("cfg-cnLanguage").value.trim(),
       globalLanguage: document.getElementById("cfg-globalLanguage").value.trim(),
       battleNetConfigPath: getMaskedInputValue("cfg-battleNetConfigPath"),
@@ -1924,7 +2107,7 @@ function setupEvents() {
     btn.addEventListener("click", async () => {
       const dir = await App().BrowseDirectory("选择目录");
       if (dir) {
-        setMaskedInput(btn.dataset.browseDir, dir, maskPath, "主播模式已隐藏路径中的用户名，关闭主播模式或点「浏览」可修改");
+        setMaskedInput(btn.dataset.browseDir, dir, maskPath, "主播模式已隐藏完整路径，关闭主播模式或点「浏览」可修改");
       }
     });
   });
@@ -1932,7 +2115,7 @@ function setupEvents() {
     btn.addEventListener("click", async () => {
       const file = await App().BrowseFile("选择可执行文件", "*.exe");
       if (file) {
-        setMaskedInput(btn.dataset.browseFile, file, maskPath, "主播模式已隐藏路径中的用户名，关闭主播模式或点「浏览」可修改");
+        setMaskedInput(btn.dataset.browseFile, file, maskPath, "主播模式已隐藏完整路径，关闭主播模式或点「浏览」可修改");
       }
     });
   });
@@ -1985,15 +2168,20 @@ function setupEvents() {
 }
 
 async function loadBuildInfoUI() {
-  if (typeof App().GetBuildInfo !== "function") return;
+  if (typeof App().GetBuildInfo !== "function") return false;
   try {
     const info = await App().GetBuildInfo();
     const verEl = document.getElementById("about-version-val");
-    if (verEl && info) {
+    if (!info) return false;
+    if (verEl) {
       const suffix = info.commit ? ` (${info.commit.slice(0, 7)})` : "";
       verEl.textContent = `${info.version || "dev"}${suffix}`;
     }
-  } catch (_) {}
+    return true;
+  } catch (e) {
+    appendLog("err", "获取版本信息失败：" + e);
+    return false;
+  }
 }
 
 function showUpdateModal(res) {
@@ -2032,7 +2220,7 @@ async function checkForUpdateUI(silent) {
     const res = await App().CheckForUpdate();
     latestUpdateCheck = res;
     if (statusEl) {
-      statusEl.textContent = res.message || (res.success ? "检查完成" : "检查失败");
+      statusEl.textContent = displayMessage(res.success ? "info" : "err", res.message || (res.success ? "检查完成" : "检查失败"));
       statusEl.className = "kv-v " + (res.success ? "kv-ok" : "kv-bad");
     }
     if (res.success && res.hasUpdate) {
@@ -2048,7 +2236,7 @@ async function checkForUpdateUI(silent) {
     }
   } catch (e) {
     if (statusEl) {
-      statusEl.textContent = "检查失败：" + e;
+      statusEl.textContent = displayMessage("err", "检查失败：" + e);
       statusEl.className = "kv-v kv-bad";
     }
     if (!silent) showToast("err", "检查更新失败：" + e);
@@ -2056,7 +2244,7 @@ async function checkForUpdateUI(silent) {
 }
 
 async function applyUpdateUI() {
-  if (updateApplying || typeof App().DownloadAndApplyUpdate !== "function") return;
+  if (updateApplying || !requireMutationAllowed() || typeof App().DownloadAndApplyUpdate !== "function") return;
   updateApplying = true;
   const applyBtn = document.getElementById("btn-update-modal-apply");
   const closeBtn = document.getElementById("btn-update-modal-close");
@@ -2076,14 +2264,14 @@ async function applyUpdateUI() {
     const res = await App().DownloadAndApplyUpdate();
     if (res && res.success) {
       if (progBar) progBar.style.width = "100%";
-      if (progText) progText.textContent = res.message || "校验通过，即将重启…";
+      if (progText) progText.textContent = maskSensitiveText(res.message || "校验通过，即将重启…");
       showToast("ok", res.message || "更新校验通过，正在自动重启…");
     } else {
-      if (progText) progText.textContent = (res && res.message) || "更新失败";
+      if (progText) progText.textContent = displayMessage("err", (res && res.message) || "更新失败");
       showToast("err", (res && res.message) || "更新失败");
     }
   } catch (e) {
-    if (progText) progText.textContent = "更新失败：" + e;
+    if (progText) progText.textContent = displayMessage("err", "更新失败：" + e);
     showToast("err", "更新失败：" + e);
   } finally {
     updateApplying = false;
@@ -2138,17 +2326,27 @@ async function init() {
         progBar.style.width = `${Math.max(4, Math.min(100, ev.percent))}%`;
       }
       if (progText && ev.message) {
-        progText.textContent = ev.message;
+        progText.textContent = maskSensitiveText(ev.message);
       }
     });
   }
-  await refreshAll();
-  await loadBuildInfoUI();
-  setStreamerMode(!!(currentCfg && currentCfg.streamerMode), false);
+  const refreshed = await refreshAll();
+  const buildLoaded = await loadBuildInfoUI();
+  setStreamerMode(streamerMode, false);
   setDebugMode(!!(currentCfg && currentCfg.debugMode), false);
+  // A partial or failed initialization must never commit a pending self-update.
+  if (!refreshed || !buildLoaded || mutationBlockReason()) return;
   appendLog("info", "就绪。配置文件：" + (currentStatus ? currentStatus.configPath : ""));
+  let mode;
+  try {
+    mode = await App().GetStartupMode();
+    const ready = await App().ConfirmUpdateReady();
+    if (ready?.success === false) throw new Error(ready.message || "更新确认失败");
+  } catch (e) {
+    appendLog("err", "无法确认更新已启动：" + e);
+    return;
+  }
 
-  const mode = await App().GetStartupMode();
   if (mode && (mode.account || mode.region)) {
     const banner = document.getElementById("quick-banner");
     const bText = document.getElementById("quick-banner-text");
@@ -2166,7 +2364,7 @@ async function init() {
       banner.classList.add("hidden");
       showToast("ok", res.message || "切换完成！");
     } else {
-      bText.textContent = `切换未完成：${res ? res.message : "发生错误"}`;
+      bText.textContent = displayMessage("err", `切换未完成：${res ? res.message : "发生错误"}`);
       setDebugMode(true, false);
     }
     return;
@@ -2184,25 +2382,26 @@ async function init() {
     return;
   }
 
-  // Normal interactive mode: if new synchronized Major.Minor season detected, auto-run block-clone dedup once.
-  // Only check whether the game itself (Overwatch.exe / NeacLoader.exe) is running, ignoring Battle.net.
-  if (
-    !autoDedupTriggered &&
-    currentCfg && currentCfg.autoDedupOnSeasonUpdate &&
-    currentStatus && currentStatus.seasonDedup && currentStatus.seasonDedup.needsDedup
-  ) {
-    autoDedupTriggered = true;
-    const gameRunning = (currentStatus.runningProcesses || []).some(p => {
-      const name = String(p.name || "").toLowerCase();
-      return name === "overwatch.exe" || name === "neacloader.exe";
-    });
-    if (gameRunning) {
-      appendLog("info", "检测到游戏正在运行，已终止本次自动校验去重任务。");
-    } else {
-      showToast("info", `检测到新赛季 ${currentStatus.seasonDedup.cnSeason} 已双服同步，正在后台校验并重新块克隆去重…`);
-      await runOp(() => (App().DeduplicateSeasonFilesAuto ? App().DeduplicateSeasonFilesAuto() : App().DeduplicateSeasonFiles()));
-    }
+  await maybeAutoDedup();
+}
+
+// Both launch and wizard completion use the same read-only eligibility checks. The backend rechecks before writing.
+async function maybeAutoDedup() {
+  if (autoDedupTriggered || mutationBlockReason() || !currentCfg?.autoDedupOnSeasonUpdate ||
+      buttonsBusy || currentStatus?.busy || currentStatus?.storageMode !== "refs" ||
+      !currentStatus?.dualMigrated || !currentStatus?.seasonDedup?.ready || !currentStatus.seasonDedup.needsDedup ||
+      wizardState?.pendingCN || wizardState?.pendingGlobal) return false;
+  const processes = currentStatus.runningProcesses;
+  if (currentStatus.processError || !Array.isArray(processes) || processes.length) {
+    appendLog("info", "游戏、战网或 Agent 正忙，或进程状态无法确认；已推迟后台自动去重。");
+    return false;
   }
+  // Never silently substitute manual dedup, which may close Battle.net.
+  if (typeof App().DeduplicateSeasonFilesAuto !== "function") return false;
+  autoDedupTriggered = true;
+  showToast("info", `检测到新赛季 ${currentStatus.seasonDedup.cnSeason} 已双服同步，正在后台校验并进行块克隆去重…`);
+  const res = await runOp(() => App().DeduplicateSeasonFilesAuto());
+  return !!res?.success;
 }
 
 window.addEventListener("DOMContentLoaded", init);

@@ -1,7 +1,6 @@
 package refs
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -113,21 +112,25 @@ func IsDiffMigrated(cfg config.Config) bool {
 	if !info.BaseExists || !info.CNExists || !info.GlobalExists {
 		return false
 	}
-	// Either the migration completion marker exists, or Global child already has real overlay data (>16 MiB).
-	return info.StateExists || info.GlobalSizeBytes > 16*1024*1024
+	for _, p := range []string{cfg.BaseVHDXPath(), cfg.CNVHDXPath(), cfg.GlobalVHDXPath()} {
+		if fi, err := os.Lstat(p); err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+			return false
+		}
+		if rp, err := IsReparsePoint(p); err != nil || rp {
+			return false
+		}
+		if err := verifyDiffImageHeader(cfg, p); err != nil {
+			return false
+		}
+	}
+	complete, _ := migrationRecord(cfg, cfg.DiffStatePath())
+	_, err := loadPendingInitState(cfg)
+	return complete && err == nil
 }
 
-// AssertDiffVolume validates that the configured mount folder is an active NTFS volume with the expected label.
+// AssertDiffVolume validates disk ownership, including the parent of a child image.
 func AssertDiffVolume(cfg config.Config) (winapi.VolumeInfo, error) {
-	vol := getVolumeInfoFn(cfg.MountRoot())
-	if !vol.Ready {
-		return vol, fmt.Errorf("差分 VHDX 挂载文件夹 %s 未挂载", cfg.EffectiveMountDir())
-	}
-	if !strings.EqualFold(vol.FileSystem, "NTFS") || vol.VolumeLabel != cfg.VolumeLabel {
-		return vol, fmt.Errorf("挂载文件夹 %s 不是目标差分 VHDX（NTFS）卷（当前：%s / %q，期望：NTFS / %q）",
-			cfg.EffectiveMountDir(), vol.FileSystem, vol.VolumeLabel, cfg.VolumeLabel)
-	}
-	return vol, nil
+	return AssertDiffImage(cfg, "")
 }
 
 // AssertActiveVolume validates the mounted volume according to the active storage mode ("refs" or "diff").
@@ -155,8 +158,8 @@ func validateNewVHDXPrechecks(cfg config.Config) error {
 		if err := assertASCIIPath(p); err != nil {
 			return err
 		}
-		if _, err := os.Stat(p); err == nil {
-			return fmt.Errorf("VHDX 已存在，拒绝覆盖：%s", p)
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			return fmt.Errorf("VHDX 已存在或无法确认路径，拒绝覆盖：%s", p)
 		}
 	}
 
@@ -168,16 +171,18 @@ func validateNewVHDXPrechecks(cfg config.Config) error {
 	if getVolumeInfoFn(cfg.MountRoot()).Ready {
 		return fmt.Errorf("挂载文件夹 %s 已被占用，请更换空白 NTFS 文件夹", mountDir)
 	}
-	if fi, err := os.Stat(mountDir); err == nil {
+	if fi, err := os.Lstat(mountDir); err == nil {
 		if !fi.IsDir() {
 			return fmt.Errorf("挂载路径已存在但不是文件夹：%s", mountDir)
 		}
-		if rp, err := IsReparsePoint(mountDir); err == nil && rp {
+		if rp, err := IsReparsePoint(mountDir); err != nil || rp {
 			return fmt.Errorf("挂载文件夹 %s 已是重解析点或挂载点，拒绝覆盖", mountDir)
 		}
-		if entries, err := os.ReadDir(mountDir); err == nil && len(entries) > 0 {
-			return fmt.Errorf("挂载文件夹 %s 必须为空文件夹（当前含 %d 项）", mountDir, len(entries))
+		if entries, err := os.ReadDir(mountDir); err != nil || len(entries) > 0 {
+			return fmt.Errorf("挂载文件夹 %s 必须为可读取的空文件夹（当前含 %d 项）", mountDir, len(entries))
 		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("无法核实挂载目录：%w", err)
 	}
 
 	if err := os.MkdirAll(cfg.RuntimeDir, 0o755); err != nil {
@@ -187,8 +192,8 @@ func validateNewVHDXPrechecks(cfg config.Config) error {
 		return err
 	}
 	dpFile := filepath.Join(cfg.RuntimeDir, "create-vhd-diskpart.txt")
-	if _, err := os.Stat(dpFile); err == nil {
-		return fmt.Errorf("检测到上次创建的临时文件 %s，请先核实再重试", dpFile)
+	if _, err := os.Lstat(dpFile); !os.IsNotExist(err) {
+		return fmt.Errorf("检测到上次创建的临时文件 %s 或无法核实该路径，请先核实再重试", dpFile)
 	}
 	return nil
 }
@@ -238,7 +243,7 @@ exit 0
 `, escapePS(baseVhd), escapePS(dpFile), escapePS(mountDir), escapePS(cfg.VolumeLabel), cfg.CapacityGiB)
 
 	tmpScript := filepath.Join(os.TempDir(), fmt.Sprintf("ow-create-diff-%d.ps1", time.Now().UnixNano()))
-	if err := os.WriteFile(tmpScript, []byte(script), 0o600); err != nil {
+	if err := writePSScript(tmpScript, script); err != nil {
 		return err
 	}
 	defer os.Remove(tmpScript)
@@ -288,6 +293,7 @@ function New-OverwatchVHDX([string]$targetVhd, [string]$fs, [bool]$devDrive){
   try {
     & (Join-Path $env:WINDIR 'System32\diskpart.exe') /s $dp
     if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $targetVhd)){throw 'VHD creation failed'}
+    if($devDrive){$script:createdRefs=$true}
   } finally {
     if(Test-Path -LiteralPath $dp){Remove-Item -LiteralPath $dp -Force -ErrorAction SilentlyContinue}
   }
@@ -324,30 +330,25 @@ if(!(Get-Command Format-Volume).Parameters.ContainsKey('DevDrive')){
   } catch {
     $refsFailed=$true
     $refsErr=$_.Exception.Message
-    try {
-      if(Test-Path -LiteralPath $refsVhd -PathType Leaf){
-        $img=Get-DiskImage -ImagePath $refsVhd -ErrorAction SilentlyContinue
-        if($img -and $img.Attached){
-          foreach($d in @($img|Get-Disk -ErrorAction SilentlyContinue)){
-            foreach($p in @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue)){
-              foreach($ap in @($p.AccessPaths)){
-                if($ap -and $ap.TrimEnd('\').Equals($normMount,[StringComparison]::OrdinalIgnoreCase)){
-                  Remove-PartitionAccessPath -InputObject $p -AccessPath $ap -ErrorAction SilentlyContinue
-                }
+    if(Test-Path -LiteralPath $refsVhd -PathType Leaf){
+      if(!$script:createdRefs){ throw 'Could not confirm ownership of the ReFS file' }
+      $img=Get-DiskImage -ImagePath $refsVhd -ErrorAction Stop
+      if($img.Attached){
+        foreach($d in @($img | Get-Disk -ErrorAction Stop)){
+          foreach($p in @(Get-Partition -DiskNumber $d.Number -ErrorAction Stop)){
+            foreach($ap in @($p.AccessPaths)){
+              if($ap -and $ap.TrimEnd('\').Equals($normMount,[StringComparison]::OrdinalIgnoreCase)){
+                Remove-PartitionAccessPath -InputObject $p -AccessPath $ap -ErrorAction Stop
               }
             }
           }
-          Dismount-DiskImage -ImagePath $refsVhd -ErrorAction SilentlyContinue | Out-Null
         }
-        Remove-Item -LiteralPath $refsVhd -Force -ErrorAction SilentlyContinue
+        Dismount-DiskImage -ImagePath $refsVhd -ErrorAction Stop | Out-Null
       }
-      if(Test-Path -LiteralPath $normMount -PathType Container){
-        $mi=Get-Item -LiteralPath $normMount -Force -ErrorAction SilentlyContinue
-        if($mi -and ($mi.Attributes -band [IO.FileAttributes]::ReparsePoint)){
-          & (Join-Path $env:WINDIR 'System32\mountvol.exe') $normMount /D 2>$null | Out-Null
-        }
-      }
-    } catch {}
+      $backup = $refsVhd + '.preserved-' + [guid]::NewGuid().ToString('N')
+      [IO.File]::Move($refsVhd,$backup)
+      $refsErr += " (preserved: $backup)"
+    }
   }
 }
 
@@ -359,7 +360,7 @@ exit 0
 `, escapePS(refsVhd), escapePS(baseVhd), escapePS(dpFile), escapePS(mountDir), escapePS(cfg.VolumeLabel), escapePS(fallbackNotePath), cfg.CapacityGiB)
 
 	tmpScript := filepath.Join(os.TempDir(), fmt.Sprintf("ow-create-auto-%d.ps1", time.Now().UnixNano()))
-	if err := os.WriteFile(tmpScript, []byte(script), 0o600); err != nil {
+	if err := writePSScript(tmpScript, script); err != nil {
 		return err
 	}
 	defer os.Remove(tmpScript)
@@ -398,102 +399,55 @@ exit 0
 	return fmt.Errorf("未检测到新创建的 VHDX 文件（ReFS 或差分基线盘均不存在）")
 }
 
-// fallbackReFSToDiffVHDX replaces an unmigrated ReFS VHDX (e.g. when block-clone self-test fails)
-// with a brand-new NTFS Differencing Base VHDX in one elevated UAC call.
+// Used only during creation. Preserve even a newly created image on fallback.
 func fallbackReFSToDiffVHDX(cfg config.Config, logFn func(string)) error {
-	refsVhd := cfg.VHDXPath()
-	baseVhd := cfg.BaseVHDXPath()
-	mountDir := cfg.EffectiveMountDir()
-	dpFile := filepath.Join(cfg.RuntimeDir, "create-vhd-diskpart.txt")
-
-	for _, p := range []string{cfg.ActiveDir(), cfg.CNDir(), cfg.GlobalDir()} {
-		if _, err := os.Stat(p); err == nil {
-			return fmt.Errorf("ReFS 卷内已存在游戏目录 %s，为防数据丢失拒绝自动降级", p)
-		}
-	}
-
-	script := fmt.Sprintf(`$ErrorActionPreference='Stop'
-$refsVhd='%s'
-$baseVhd='%s'
-$dp='%s'
-$mountDir='%s'
-$label='%s'
-$capacity=[long]%d * 1GB
-$normMount=$mountDir.TrimEnd('\')
-if(Test-Path -LiteralPath $baseVhd){throw 'Base VHDX already exists'}
-if(Test-Path -LiteralPath $refsVhd -PathType Leaf){
-  $img=Get-DiskImage -ImagePath $refsVhd
-  if($img.Attached){
-    foreach($d in @($img|Get-Disk)){
-      foreach($p in @(Get-Partition -DiskNumber $d.Number)){
-        foreach($ap in @($p.AccessPaths)){
-          if($ap -and $ap.TrimEnd('\').Equals($normMount,[StringComparison]::OrdinalIgnoreCase)){
-            Remove-PartitionAccessPath -InputObject $p -AccessPath $ap
-          }
-        }
-      }
-    }
-    Dismount-DiskImage -ImagePath $refsVhd | Out-Null
-  }
-  Remove-Item -LiteralPath $refsVhd -Force
-}
-if(Test-Path -LiteralPath $normMount -PathType Container){
-  $mi=Get-Item -LiteralPath $normMount -Force
-  if($mi.Attributes -band [IO.FileAttributes]::ReparsePoint){
-    & (Join-Path $env:WINDIR 'System32\mountvol.exe') $normMount /D 2>$null | Out-Null
-  }
-} else {
-  New-Item -ItemType Directory -Path $normMount -Force | Out-Null
-}
-@(("create vdisk file=" + '"' + $baseVhd + '"' + " maximum=$($capacity/1MB) type=expandable"),'exit') | Set-Content -LiteralPath $dp -Encoding ASCII
-try {
-  & (Join-Path $env:WINDIR 'System32\diskpart.exe') /s $dp
-  if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $baseVhd)){throw 'Base VHDX creation failed'}
-} finally {
-  if(Test-Path -LiteralPath $dp){Remove-Item -LiteralPath $dp -Force -ErrorAction SilentlyContinue}
-}
-$img=Mount-DiskImage -ImagePath $baseVhd -StorageType VHDX -NoDriveLetter -PassThru
-$disks=@($img|Get-Disk)
-if($disks.Count -ne 1){throw 'Virtual disk association not unique'}
-$d=$disks[0]
-if($d.IsBoot -or $d.IsSystem -or $d.PartitionStyle -ne 'RAW' -or $d.Size -ne $capacity -or $d.BusType -notin @('File Backed Virtual','Virtual')){throw 'Not expected RAW VHDX'}
-Initialize-Disk -InputObject $d -PartitionStyle GPT -Confirm:$false
-$d=Get-DiskImage -ImagePath $baseVhd | Get-Disk
-$part=New-Partition -DiskNumber $d.Number -UseMaximumSize
-Format-Volume -Partition $part -FileSystem NTFS -NewFileSystemLabel $label -Confirm:$false | Out-Null
-$part=Get-Partition -DiskNumber $d.Number -PartitionNumber $part.PartitionNumber
-if($part.DriveLetter){
-  Remove-PartitionAccessPath -InputObject $part -AccessPath ($part.DriveLetter + ':\')
-  $part=Get-Partition -DiskNumber $d.Number -PartitionNumber $part.PartitionNumber
-}
-Add-PartitionAccessPath -InputObject $part -AccessPath $normMount
-exit 0
-`, escapePS(refsVhd), escapePS(baseVhd), escapePS(dpFile), escapePS(mountDir), escapePS(cfg.VolumeLabel), cfg.CapacityGiB)
-
-	tmpScript := filepath.Join(os.TempDir(), fmt.Sprintf("ow-fallback-diff-%d.ps1", time.Now().UnixNano()))
-	if err := os.WriteFile(tmpScript, []byte(script), 0o600); err != nil {
+	if _, err := AssertReFSVolume(cfg); err != nil {
 		return err
 	}
-	defer os.Remove(tmpScript)
-
-	logFn("等待 Windows UAC 确认将空的 ReFS VHDX 替换为差分基线 VHDX（NTFS）…")
-	code, err := runElevatedPowerShellFn(tmpScript, nil, false)
+	if err := waitUntilIdleFn(false, 2*time.Second, logFn); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(cfg.EffectiveMountDir())
 	if err != nil {
 		return err
 	}
-	if code != 0 {
-		return fmt.Errorf("降级替换为差分基线 VHDX 失败（退出码 %d）", code)
+	for _, entry := range entries {
+		if entry.IsDir() && (strings.EqualFold(entry.Name(), "System Volume Information") || strings.EqualFold(entry.Name(), "$RECYCLE.BIN")) {
+			continue
+		}
+		return fmt.Errorf("新建卷存在其他内容，已保留镜像")
 	}
-	if _, err := AssertDiffVolume(cfg); err != nil {
+	safeCfg := cfg
+	safeCfg.AutoCloseBattleNet = false
+	if err := dismountVHDXInternal(safeCfg, false, logFn); err != nil {
 		return err
 	}
-	logFn(fmt.Sprintf("已自动切换为差分 VHDX 模式并挂载基线盘（NTFS）：%s", mountDir))
-	return nil
+	backup := fmt.Sprintf("%s.preserved-%d", cfg.VHDXPath(), time.Now().UnixNano())
+	if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+		return fmt.Errorf("无法确认保留路径可用")
+	}
+	if err := os.Rename(cfg.VHDXPath(), backup); err != nil {
+		return err
+	}
+	logFn("新建 ReFS 盘未节省空间，原镜像已保留到 " + backup)
+	if err := validateNewVHDXPrechecks(cfg); err != nil {
+		return err
+	}
+	return createDiffBaseVHDX(cfg, logFn)
 }
 
 // MountDiffVHDX mounts the chosen Differencing VHDX ("CN", "Global", "Base", or "" for auto)
 // onto the configured NTFS folder mount point, safely dismounting any other sibling VHDX first.
 func MountDiffVHDX(cfg config.Config, targetVersion string, logFn func(string)) error {
+	unlock, err := lockDeployment(cfg)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return mountDiffVHDXLocked(cfg, targetVersion, logFn)
+}
+
+func mountDiffVHDXLocked(cfg config.Config, targetVersion string, logFn func(string)) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -543,15 +497,35 @@ func MountDiffVHDX(cfg config.Config, targetVersion string, logFn func(string)) 
 	}
 	if !isChild {
 		// Never mount Base read-write if child differencing disks already exist!
-		if _, err := os.Stat(cnVhd); err == nil {
-			return fmt.Errorf("检测到已存在差分镜像 %s，禁止直接挂载只读基线盘 %s", filepath.Base(cnVhd), filepath.Base(baseVhd))
-		}
-		if _, err := os.Stat(glVhd); err == nil {
-			return fmt.Errorf("检测到已存在差分镜像 %s，禁止直接挂载只读基线盘 %s", filepath.Base(glVhd), filepath.Base(baseVhd))
+		for _, child := range []string{cnVhd, glVhd} {
+			if _, err := os.Lstat(child); !os.IsNotExist(err) {
+				return fmt.Errorf("检测到已存在或无法确认差分镜像 %s，禁止直接挂载只读基线盘 %s", filepath.Base(child), filepath.Base(baseVhd))
+			}
 		}
 	}
 
+	// Check the intended file and parent before detaching the current volume.
+	for _, path := range []string{baseVhd, targetVhd} {
+		if err := verifyDiffImageHeader(cfg, path); err != nil {
+			return fmt.Errorf("无法确认目标 VHDX 文件头：%w", err)
+		}
+	}
 	enforceBaseRO := "false"
+	// A manual mount can detach the currently active child. Never close
+	// Battle.net implicitly from a maintenance action or a startup task.
+	if err := waitUntilIdleFn(false, 2*time.Second, logFn); err != nil {
+		return err
+	}
+	if current := getVolumeInfoFn(cfg.MountRoot()); current.Ready {
+		mode, err := diffImageMode(cfg, current)
+		if err != nil {
+			return fmt.Errorf("无法核实当前挂载点身份，已停止换盘：%w", err)
+		}
+		if strings.EqualFold(mode, target) {
+			logFn("目标差分镜像已挂载，无需重新操作磁盘。")
+			return nil
+		}
+	}
 	if isChild {
 		enforceBaseRO = "true"
 	}
@@ -609,7 +583,7 @@ exit 0
 `, psMountHelpers, escapePS(baseVhd), escapePS(cnVhd), escapePS(glVhd), escapePS(targetVhd), enforceBaseRO, escapePS(mountDir), escapePS(cfg.VolumeLabel), escapePS(dpFile), cfg.CapacityGiB)
 
 	tmpScript := filepath.Join(os.TempDir(), fmt.Sprintf("ow-mount-diff-%d.ps1", time.Now().UnixNano()))
-	if err := os.WriteFile(tmpScript, []byte(script), 0o600); err != nil {
+	if err := writePSScript(tmpScript, script); err != nil {
 		return err
 	}
 	defer os.Remove(tmpScript)
@@ -622,7 +596,7 @@ exit 0
 	if code != 0 {
 		return fmt.Errorf("挂载差分 VHDX（%s）失败（退出码 %d）", target, code)
 	}
-	if _, err := AssertDiffVolume(cfg); err != nil {
+	if _, err := AssertDiffImage(cfg, target); err != nil {
 		return err
 	}
 	logFn(fmt.Sprintf("已成功挂载差分 VHDX（%s）：%s（NTFS / %s）", target, mountDir, cfg.VolumeLabel))
@@ -632,20 +606,29 @@ exit 0
 // MigrateDualVersionsDiff deploys CN into Base VHDX, seals Base as read-only, creates CN & Global
 // differencing children, and smart-overlays Global (skipping SHA256-identical files to minimize diff size).
 func MigrateDualVersionsDiff(cfg config.Config, logFn func(string)) error {
-	if _, err := AssertDiffVolume(cfg); err != nil {
+	unlock, err := lockDeployment(cfg)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return migrateDualVersionsDiffLocked(cfg, logFn)
+}
+
+func migrateDualVersionsDiffLocked(cfg config.Config, logFn func(string)) error {
+	if _, err := AssertDiffImage(cfg, "Base"); err != nil {
 		return err
 	}
 	if err := waitUntilIdleFn(false, 2*time.Second, logFn); err != nil {
 		return err
 	}
 	for _, p := range []string{cfg.CNVHDXPath(), cfg.GlobalVHDXPath()} {
-		if _, err := os.Stat(p); err == nil {
-			return fmt.Errorf("目标差分虚拟磁盘已存在 %s，拒绝覆盖已有部署", p)
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			return fmt.Errorf("目标差分虚拟磁盘已存在或无法确认 %s，拒绝覆盖已有部署", p)
 		}
 	}
 	for _, p := range []string{activeDirFn(cfg), cnDirFn(cfg), globalDirFn(cfg)} {
-		if _, err := os.Stat(p); err == nil {
-			return fmt.Errorf("基线 VHDX 挂载文件夹内已存在游戏目录 %s，拒绝覆盖已有部署", p)
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			return fmt.Errorf("基线 VHDX 挂载文件夹内已有或无法确认游戏目录 %s，拒绝覆盖已有部署", p)
 		}
 	}
 
@@ -679,6 +662,9 @@ func MigrateDualVersionsDiff(cfg config.Config, logFn func(string)) error {
 		logFn("未检测到国服源目录，将以国际服作为单源基线盘迁移，并预先创建国服差分盘（后续首次登录国服时自动挂载并增量更新）…")
 	}
 
+	if err := writeMigrationRecord(cfg, cfg.DiffStatePath(), false); err != nil {
+		return fmt.Errorf("写入差分迁移进度失败：%w", err)
+	}
 	activeDir := activeDirFn(cfg)
 	if err := os.MkdirAll(activeDir, 0o755); err != nil {
 		return err
@@ -696,6 +682,12 @@ func MigrateDualVersionsDiff(cfg config.Config, logFn func(string)) error {
 		return fmt.Errorf("基线盘%s分支复核失败：%s %s", seedLabel, baseVerify.Branch, baseVerify.Error)
 	}
 
+	if err := waitUntilIdleFn(false, 2*time.Second, logFn); err != nil {
+		return err
+	}
+	if _, err := AssertDiffImage(cfg, "Base"); err != nil {
+		return err
+	}
 	logFn("步骤 2/4：等待 UAC 锁定基线盘为只读，并创建国服/国际服双差分 VHDX…")
 	baseVhd := cfg.BaseVHDXPath()
 	cnVhd := cfg.CNVHDXPath()
@@ -723,22 +715,26 @@ if((Test-Path -LiteralPath $cnVhd) -or (Test-Path -LiteralPath $glVhd)){throw 'C
 
 # 1. Flush and dismount Base VHDX cleanly
 $bImg=Get-DiskImage -ImagePath $baseVhd
+if(!$bImg.Attached){throw 'Expected mounted base image'}
+$matchedMount=$false
 if($bImg.Attached){
   foreach($d in @($bImg|Get-Disk)){
     foreach($p in @(Get-Partition -DiskNumber $d.Number)){
       foreach($ap in @($p.AccessPaths)){
         if($ap -and $ap.TrimEnd('\').Equals($normMount,[StringComparison]::OrdinalIgnoreCase)){
+          $matchedMount=$true
           Remove-PartitionAccessPath -InputObject $p -AccessPath $ap
         }
       }
     }
   }
+  if(!$matchedMount){throw 'Mount path is not owned by base image'}
   Dismount-DiskImage -ImagePath $baseVhd | Out-Null
 }
 if(Test-Path -LiteralPath $normMount -PathType Container){
   $mi=Get-Item -LiteralPath $normMount -Force
   if($mi.Attributes -band [IO.FileAttributes]::ReparsePoint){
-    & (Join-Path $env:WINDIR 'System32\mountvol.exe') $normMount /D 2>$null | Out-Null
+    throw 'Unexpected reparse point after dismounting base image'
   }
 }
 
@@ -778,7 +774,7 @@ exit 0
 `, escapePS(baseVhd), escapePS(cnVhd), escapePS(glVhd), escapePS(mountTargetVhd), escapePS(dpFile), escapePS(mountDir), escapePS(cfg.VolumeLabel), cfg.CapacityGiB)
 
 	tmpScript := filepath.Join(os.TempDir(), fmt.Sprintf("ow-branch-diff-%d.ps1", time.Now().UnixNano()))
-	if err := os.WriteFile(tmpScript, []byte(script), 0o600); err != nil {
+	if err := writePSScript(tmpScript, script); err != nil {
 		return err
 	}
 	defer os.Remove(tmpScript)
@@ -790,7 +786,7 @@ exit 0
 	if code != 0 {
 		return fmt.Errorf("创建双差分 VHDX 失败（退出码 %d）", code)
 	}
-	if _, err := AssertDiffVolume(cfg); err != nil {
+	if _, err := AssertDiffImage(cfg, mountAfterBranch); err != nil {
 		return err
 	}
 
@@ -803,12 +799,7 @@ exit 0
 		if err := writePendingInitState(cfg, pending); err != nil {
 			return fmt.Errorf("写入待初始化状态失败: %w", err)
 		}
-		stateBytes, _ := json.MarshalIndent(diffMigrationState{
-			CNBranch:     cfg.CNBranch,
-			GlobalBranch: cfg.GlobalBranch,
-			MigratedAt:   time.Now().UTC().Format(time.RFC3339),
-		}, "", "  ")
-		if err := os.WriteFile(cfg.DiffStatePath(), stateBytes, 0o600); err != nil {
+		if err := writeMigrationRecord(cfg, cfg.DiffStatePath(), true); err != nil {
 			return fmt.Errorf("写入差分迁移标记失败: %w", err)
 		}
 		diffInfo := GetDiffVHDXInfo(cfg)
@@ -827,6 +818,9 @@ exit 0
 		return nil
 	}
 
+	if err := writePendingInitState(cfg, PendingInitState{}); err != nil {
+		return err
+	}
 	logFn("步骤 3/4 & 4/4：在国际服差分盘执行智能差量覆盖与全量 SHA256 校验（相同文件零写入）…")
 	copied, skipped, deleted, err := overlayDiffTree(cfg.GlobalSource, activeDir, logFn)
 	if err != nil {
@@ -837,12 +831,7 @@ exit 0
 		return fmt.Errorf("国际服差分盘分支复核失败：%s %s", glVerify.Branch, glVerify.Error)
 	}
 
-	stateBytes, _ := json.MarshalIndent(diffMigrationState{
-		CNBranch:     cfg.CNBranch,
-		GlobalBranch: cfg.GlobalBranch,
-		MigratedAt:   time.Now().UTC().Format(time.RFC3339),
-	}, "", "  ")
-	if err := os.WriteFile(cfg.DiffStatePath(), stateBytes, 0o600); err != nil {
+	if err := writeMigrationRecord(cfg, cfg.DiffStatePath(), true); err != nil {
 		return fmt.Errorf("写入差分迁移标记失败: %w", err)
 	}
 

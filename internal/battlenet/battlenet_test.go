@@ -1,9 +1,13 @@
 package battlenet
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -12,6 +16,7 @@ func isolateBattleNetEnv(t *testing.T) (localAppData, appData string) {
 	base := t.TempDir()
 	localAppData = filepath.Join(base, "LocalAppData")
 	appData = filepath.Join(base, "AppData")
+	t.Setenv("OVERWATCH_DUAL_CONFIG_DIR", "")
 	t.Setenv("LOCALAPPDATA", localAppData)
 	t.Setenv("APPDATA", appData)
 	return localAppData, appData
@@ -301,7 +306,7 @@ func TestAccountBookLegacyAndFallbackSeeding(t *testing.T) {
 		_ = os.WriteFile(bnetCfg, []byte(`{"Client":{"SavedAccountNames":"z@example.com,a@example.com","LoginSettings":{"SelectedRegion":"TW"}}}`), 0o600)
 
 		book := LoadAccountBook(bnetCfg, "", "", "")
-		if len(book) != 2 || book[0].Account != "a@example.com" || book[1].Account != "z@example.com" || book[0].Region != "TW" {
+		if len(book) != 1 || book[0].Account != "z@example.com" || book[0].Region != "TW" {
 			t.Fatalf("unexpected fallback book: %+v", book)
 		}
 	})
@@ -349,5 +354,325 @@ func TestSnapshotHelpers(t *testing.T) {
 	// Removing non-existent snapshot is a no-op
 	if err := RemoveSnapshot(root, "missing@example.com", "US"); err != nil {
 		t.Fatalf("RemoveSnapshot missing error: %v", err)
+	}
+}
+
+func TestDefaultAccountBookPathOverrideAndRegionLabels(t *testing.T) {
+	overrideDir := t.TempDir()
+	t.Setenv("OVERWATCH_DUAL_CONFIG_DIR", overrideDir)
+	want := filepath.Join(overrideDir, "accounts.json")
+	if got := DefaultAccountBookPath(); got != want {
+		t.Fatalf("DefaultAccountBookPath() = %q, want %q", got, want)
+	}
+
+	labels := map[string]string{
+		"CN":      "国服",
+		"tw":      "亚服",
+		"KR":      "韩服",
+		"us":      "美服",
+		"EU":      "欧服",
+		"UNKNOWN": "UNKNOWN",
+	}
+	for code, wantLabel := range labels {
+		if got := RegionLabel(code); got != wantLabel {
+			t.Errorf("RegionLabel(%q) = %q, want %q", code, got, wantLabel)
+		}
+	}
+
+	longName := SafeAccountName(strings.Repeat("a", 150))
+	if len(longName) != 100 {
+		t.Errorf("SafeAccountName truncation len = %d, want 100", len(longName))
+	}
+	if got := SafeAccountName("!!!@@@###"); got != "at__at__at" {
+		t.Errorf("SafeAccountName special chars = %q", got)
+	}
+}
+
+func TestSaveAndRestoreSnapshotValidation(t *testing.T) {
+	root := t.TempDir()
+	if _, err := SaveSnapshot(root, filepath.Join(root, "missing.config"), "", "CN"); err == nil {
+		t.Fatalf("expected error for empty account")
+	}
+	if _, err := SaveSnapshot(root, filepath.Join(root, "missing.config"), "a@b.com", "CN"); err == nil {
+		t.Fatalf("expected error for missing Battle.net.config")
+	}
+
+	// Missing snapshot returns (false, nil)
+	ok, err := RestoreSnapshot(root, "none@example.com", "CN", false)
+	if err != nil || ok {
+		t.Fatalf("expected (false, nil) for missing snapshot, got (%v, %v)", ok, err)
+	}
+
+	// Corrupt registry.json returns error
+	badDir := SnapshotDir(root, "bad@example.com", "TW")
+	_ = os.MkdirAll(badDir, 0o755)
+	_ = os.WriteFile(filepath.Join(badDir, "registry.json"), []byte("{not-json"), 0o600)
+	if _, err := RestoreSnapshot(root, "bad@example.com", "TW", false); err == nil {
+		t.Fatalf("expected parse error for corrupt registry.json")
+	}
+
+	// toUint64 edge cases
+	if toUint64(float64(-5)) != 0 || toUint64(float64(42)) != 42 || toUint64(int64(99)) != 99 || toUint64(int(-1)) != 0 || toUint64("str") != 0 {
+		t.Fatalf("toUint64 edge case mismatch")
+	}
+}
+
+func TestAccountBookReadOnlyAndPersistenceFailure(t *testing.T) {
+	isolateBattleNetEnv(t)
+	cfgPath := filepath.Join(t.TempDir(), "Battle.net.config")
+	raw := []byte("{\"Client\":{\"SavedAccountNames\":\"a@example.com\",\"LoginSettings\":{\"SelectedRegion\":\"CN\"}}}")
+	if err := os.WriteFile(cfgPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	book := LoadAccountBook(cfgPath, "", "", "")
+	if len(book) != 1 {
+		t.Fatalf("seeded book = %#v", book)
+	}
+	if _, err := os.Stat(DefaultAccountBookPath()); !os.IsNotExist(err) {
+		t.Fatal("read-only import wrote an account book", err)
+	}
+	next, added, err := AddAccountEntry(book, "a@example.com", "TW", "")
+	if err != nil || !added || len(next) != 2 {
+		t.Fatalf("cross-region add failed: %#v %v", next, err)
+	}
+	if next[0].Region == next[1].Region {
+		t.Fatal("same account in two regions collapsed")
+	}
+	corrupt := []byte("{broken account book")
+	if err := os.WriteFile(DefaultAccountBookPath(), corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := append([]AccountEntry(nil), next...)
+	returned, changed, err := UpdateAccountNote(next, "a@example.com", "TW", "new note")
+	if err == nil || changed || !reflect.DeepEqual(before, next) || !reflect.DeepEqual(before, returned) {
+		t.Fatal("failed write reported success or mutated input")
+	}
+	returned, changed, err = AddAccountEntry(next, "a@example.com", "TW", "new note")
+	if err == nil || changed || !reflect.DeepEqual(before, next) || !reflect.DeepEqual(before, returned) {
+		t.Fatal("failed add/update mutated input")
+	}
+	returned, changed, err = RemoveAccountEntry(next, "a@example.com", "TW")
+	if err == nil || changed || !reflect.DeepEqual(before, next) || !reflect.DeepEqual(before, returned) {
+		t.Fatal("failed deletion mutated input")
+	}
+	got, err := os.ReadFile(DefaultAccountBookPath())
+	if err != nil || !bytes.Equal(got, corrupt) {
+		t.Fatal("corrupt account book was overwritten")
+	}
+}
+
+func TestConfigTargetPreflightAndBackupPreservation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "Battle.net.config")
+	original := []byte("{\"Client\":{\"SavedAccountNames\":\"a@example.com\",\"LoginSettings\":{\"SelectedRegion\":\"TW\"}},\"ExactInteger\":18446744073709551615}")
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateConfigTarget(path, "a@example.com", "KR"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path + ".backup"); !os.IsNotExist(err) {
+		t.Fatal("preflight wrote backup")
+	}
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, original) {
+		t.Fatal("preflight mutated source")
+	}
+	if _, _, err := SetConfigTarget(path, "a@example.com", "KR"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(path); !bytes.Contains(got, []byte("18446744073709551615")) {
+		t.Fatal("large integer lost precision")
+	}
+	current, _ := os.ReadFile(path)
+	first, backup, err := SetConfigTarget(path, "A@example.com", "KR")
+	if err != nil || !first || backup != "" {
+		t.Fatalf("idempotent target rewrote config: %v %q %v", first, backup, err)
+	}
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, current) {
+		t.Fatal("idempotent target changed bytes")
+	}
+	for _, bad := range []string{"{badjson", "null", "{\"Client\":{\"SavedAccountNames\":[]}}", "{\"Client\":{\"SavedAccountNames\":\"a@example.com\",\"LoginSettings\":false}}", "{\"Client\":{\"LoginSettings\":{\"SelectedRegion\":12}}}"} {
+		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateConfigTarget(path, "a@example.com", "TW"); err == nil {
+			t.Fatalf("invalid preflight accepted: %s", bad)
+		}
+		if _, _, err := SetConfigTarget(path, "a@example.com", "TW"); err == nil {
+			t.Fatal("invalid target accepted")
+		}
+		got, _ := os.ReadFile(path + ".backup")
+		if !bytes.Equal(got, original) {
+			t.Fatal("last valid backup was overwritten")
+		}
+		got, _ = os.ReadFile(path)
+		if string(got) != bad {
+			t.Fatal("malformed source was overwritten")
+		}
+	}
+	unknown := []byte("{\"Client\":{\"SavedAccountNames\":\"a@example.com\",\"LoginSettings\":{\"SelectedRegion\":\"XX\"}}}")
+	if err := os.WriteFile(path, unknown, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if st := ReadConfigState(path); st.RegionExplicit {
+		t.Fatal("unrecognized region treated as explicit")
+	}
+}
+
+func fixtureSnapshot(t *testing.T, dir, account, region, ts string, values int, reg string) SnapshotManifest {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	mf := SnapshotManifest{SchemaVersion: 2, Account: account, Region: region, UpdatedUtc: ts, UnifiedAuthValueCount: values}
+	raw, err := json.Marshal(mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if reg != "" {
+		if err := os.WriteFile(filepath.Join(dir, "registry.json"), []byte(reg), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return mf
+}
+
+func TestSnapshotIdentityAndLegacyCollision(t *testing.T) {
+	root := t.TempDir()
+	a, b := "a+b@example.com", "a_b@example.com"
+	if SnapshotDir(root, a, "CN") == SnapshotDir(root, b, "CN") || SnapshotDir(root, a, "CN") == SnapshotDir(root, a, "TW") {
+		t.Fatal("snapshot identity collision")
+	}
+	if SnapshotDir(root, " A+B@example.com ", " cn ") != SnapshotDir(root, a, "CN") {
+		t.Fatal("snapshot normalization differs")
+	}
+	legacy := legacySnapshotDir(root, a, "CN")
+	if legacy != legacySnapshotDir(root, b, "CN") {
+		t.Fatal("fixture is not a legacy collision")
+	}
+	fixtureSnapshot(t, legacy, a, "CN", "2026-01-01T00:00:00Z", 0, "")
+	if got, _, err := findSnapshot(root, a, "CN"); err != nil || got != legacy {
+		t.Fatal(got, err)
+	}
+	if _, _, err := findSnapshot(root, b, "CN"); err == nil {
+		t.Fatal("legacy collision accepted")
+	}
+	if err := RemoveSnapshot(root, b, "CN"); err == nil {
+		t.Fatal("wrong account's snapshot accepted for deletion")
+	}
+	if _, err := os.Stat(filepath.Join(legacy, "manifest.json")); err != nil {
+		t.Fatal("legacy original deleted", err)
+	}
+	fresh := SnapshotDir(root, b, "CN")
+	fixtureSnapshot(t, fresh, b, "CN", "2026-01-02T00:00:00Z", 0, "")
+	if got, _, err := findSnapshot(root, b, "CN"); err != nil || got != fresh {
+		t.Fatal(got, err)
+	}
+}
+
+func TestSnapshotMalformedPayloadPreflight(t *testing.T) {
+	for _, tc := range []struct {
+		reg   string
+		count int
+	}{
+		{"{bad", 0},
+		{"{\"name\":\"UnifiedAuth\",\"values\":[{\"name\":\"test\",\"kind\":\"REG_BINARY\",\"value\":\"not valid base64\"}]}", 1},
+		{"{\"name\":\"wrong\",\"values\":[{\"name\":\"test\",\"kind\":\"REG_SZ\",\"value\":\"fixture\"}]}", 1},
+		{"{\"name\":\"UnifiedAuth\",\"values\":[{\"name\":\"test\",\"kind\":\"REG_DWORD\",\"value\":4294967296}]}", 1},
+		{"{\"name\":\"UnifiedAuth\",\"values\":[{\"name\":\"test\",\"kind\":\"REG_SZ\",\"value\":\"fixture\"}]}", 2},
+		{"{\"name\":\"UnifiedAuth\",\"values\":[]}", 0},
+		{"{\"name\":\"UnifiedAuth\",\"values\":[{\"name\":\"test\",\"kind\":\"REG_NONE\",\"value\":\"\"}]}", 1},
+	} {
+		root := t.TempDir()
+		dir := SnapshotDir(root, "fixture@example.com", "CN")
+		m := fixtureSnapshot(t, dir, "fixture@example.com", "CN", "2026-01-01T00:00:00Z", tc.count, tc.reg)
+		if _, err := readSnapshotData(dir, m); err == nil {
+			t.Fatalf("invalid snapshot passed preflight: %q", tc.reg)
+		}
+	}
+}
+
+func TestSnapshotReplacementAndPreviewPreserveOldData(t *testing.T) {
+	root := t.TempDir()
+	account := "fixture@example.com"
+	target := SnapshotDir(root, account, "CN")
+	const oldPayload = "old isolated fixture"
+	m := fixtureSnapshot(t, target, account, "CN", "2026-01-01T00:00:00Z", 1, oldPayload)
+	if err := publishSnapshot(root, filepath.Join(root, "missing"), target, m); err == nil {
+		t.Fatal("expected publication failure")
+	}
+	if got, err := os.ReadFile(filepath.Join(target, "registry.json")); err != nil || string(got) != oldPayload {
+		t.Fatal("old snapshot lost", err)
+	}
+	preview := ListSnapshots(root)
+	if len(preview) != 1 {
+		t.Fatalf("expected one preview: %#v", preview)
+	}
+	fixtureSnapshot(t, target, account, "CN", "2026-01-02T00:00:00Z", 1, oldPayload)
+	if err := RemoveSnapshotAt(root, preview[0]); err == nil {
+		t.Fatal("stale preview accepted")
+	}
+	if err := os.WriteFile(filepath.Join(target, "notes.txt"), []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(root, "stage")
+	fixtureSnapshot(t, stage, account, "CN", "2026-01-03T00:00:00Z", 1, "new isolated fixture")
+	if err := publishSnapshot(root, stage, target, m); err == nil {
+		t.Fatal("mixed directory overwritten")
+	}
+	if err := RemoveSnapshot(root, account, "CN"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(target, "notes.txt")); err != nil || string(got) != "unrelated" {
+		t.Fatal("unrelated file deleted", err)
+	}
+}
+
+func TestApplySnapshotRollback(t *testing.T) {
+	before := RegistryKeySnap{Name: "UnifiedAuth", Values: []RegistryValueSnap{{Name: "old", Kind: "REG_SZ", Value: "fixture"}}}
+	next := RegistryKeySnap{Name: "UnifiedAuth", Values: []RegistryValueSnap{{Name: "new", Kind: "REG_SZ", Value: "fixture"}}}
+	simulated := before
+	calls := 0
+	err := applyWithRollback(before, next, false, func(s RegistryKeySnap, replace bool) error {
+		calls++
+		simulated = s
+		if calls == 1 {
+			return errors.New("injected partial write failure")
+		}
+		if !replace {
+			t.Error("rollback did not use full replacement")
+		}
+		return nil
+	})
+	if err == nil || calls != 2 || !reflect.DeepEqual(simulated, before) {
+		t.Fatal("rollback failed to preserve previous state")
+	}
+}
+
+func TestSnapshotNewestAndBothCopiesRemoved(t *testing.T) {
+	root := t.TempDir()
+	account := "fixture@example.com"
+	hashed := SnapshotDir(root, account, "TW")
+	legacy := legacySnapshotDir(root, account, "TW")
+	fixtureSnapshot(t, hashed, account, "TW", "2026-01-01T00:00:00Z", 1, "hashed fixture")
+	fixtureSnapshot(t, legacy, account, "TW", "2026-01-02T00:00:00Z", 1, "legacy fixture")
+	if got, _, err := findSnapshot(root, account, "TW"); err != nil || got != legacy {
+		t.Fatal("newest legacy not selected", got, err)
+	}
+	fixtureSnapshot(t, legacy, account, "TW", "2026-01-01T00:00:00Z", 1, "legacy fixture")
+	if got, _, err := findSnapshot(root, account, "TW"); err != nil || got != hashed {
+		t.Fatal("hashed not preferred on tie", got, err)
+	}
+	if len(ListSnapshots(root)) != 2 {
+		t.Fatal("physical cleanup plan must contain both snapshots")
+	}
+	if err := RemoveSnapshot(root, account, "TW"); err != nil {
+		t.Fatal(err)
+	}
+	if len(ListSnapshots(root)) != 0 {
+		t.Fatal("stale legacy snapshot reappeared")
 	}
 }

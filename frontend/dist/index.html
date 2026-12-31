@@ -8,6 +8,17 @@
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
+  <!-- Shared Windows 4-color UAC Shield SVG symbol -->
+  <svg class="svg-sprite" aria-hidden="true" focusable="false">
+    <symbol id="uac-shield" viewBox="0 0 16 16">
+      <path d="M8 1.4L2.4 3.4V7.8H8Z" fill="#1C82F2" />
+      <path d="M8 1.4L13.6 3.4V7.8H8Z" fill="#F7C927" />
+      <path d="M2.4 7.8H8V14.6C4.9 13.6 2.4 11.2 2.4 7.8Z" fill="#F7C927" />
+      <path d="M8 7.8H13.6C13.6 11.2 11.1 13.6 8 14.6Z" fill="#1C82F2" />
+      <path d="M8 1.8V14.2M2.8 7.8H13.2" stroke="rgba(0,0,0,0.22)" stroke-width="0.6" />
+      <path d="M8 1.4L2.4 3.4V7.8C2.4 11.2 4.9 13.6 8 14.6C11.1 13.6 13.6 11.2 13.6 7.8V3.4Z" fill="none" stroke="#E9F0FA" stroke-width="1.15" stroke-linejoin="round" />
+    </symbol>
+  </svg>
   <div class="app-shell">
     <!-- TOP BAR -->
     <header class="topbar">
@@ -73,6 +84,10 @@
         </div>
       </div>
 
+      <div id="safety-banner" class="banner toast-bar toast-err hidden" role="alert">
+        <div class="banner-inner"><span id="safety-banner-text"></span></div>
+      </div>
+
       <div id="setup-banner" class="banner setup-banner hidden">
         <div class="banner-inner">
           <span id="setup-banner-text">尚未检测到双服 VHDX 部署，可按引导完成首次配置。</span>
@@ -110,11 +125,11 @@
           <div class="quick-switch-block">
             <div class="switch-hero">
               <button id="btn-switch-cn" type="button" class="hero-btn">
-                <span class="hero-title">使用国服账号启动</span>
+                <span class="hero-title"><svg id="uac-hero-cn" class="uac-shield-icon hidden" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg><span>使用国服账号启动</span></span>
                 <span id="hero-cn-desc" class="hero-desc">--</span>
               </button>
               <button id="btn-switch-global" type="button" class="hero-btn">
-                <span class="hero-title">使用国际服账号启动</span>
+                <span class="hero-title"><svg id="uac-hero-global" class="uac-shield-icon hidden" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg><span>使用国际服账号启动</span></span>
                 <span id="hero-global-desc" class="hero-desc">--</span>
               </button>
             </div>
@@ -125,7 +140,7 @@
               </label>
               <div class="row-right-inline" style="display:flex;align-items:center;gap:8px;">
                 <button id="btn-mount-inline" type="button" class="btn btn-primary btn-xs hidden" data-busy-lock>
-                  <svg class="uac-shield-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L2.5 3.6V7.7C2.5 11.1 4.9 13.7 8 14.7C11.1 13.7 13.5 11.1 13.5 7.7V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 3.2V13.1" stroke="currentColor" stroke-width="1.1" opacity="0.65"/></svg>
+                  <svg class="uac-shield-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg>
                   <span>挂载 VHDX</span>
                 </button>
               </div>
@@ -166,7 +181,7 @@
                 <div class="toggle-list">
                   <label class="checkbox-label">
                     <input type="checkbox" id="cfg-enableAccountSwitch" />
-                    <span>桌面国/国际双快捷方式切换时同时切默认账号</span>
+                    <span>一键切国服/国际服时同时切换至上次登录账号</span>
                   </label>
                   <label class="checkbox-label">
                     <input type="checkbox" id="cfg-enableAuthSnapshot" />
@@ -219,16 +234,8 @@
               </div>
 
               <div class="card">
-                <div class="card-section-title">默认账号与语言</div>
+                <div class="card-section-title">启动语言</div>
                 <div class="form-stack">
-                  <label class="field">
-                    <span>国服默认快捷方式账号</span>
-                    <input type="text" id="cfg-cnAccount" />
-                  </label>
-                  <label class="field">
-                    <span>国际服默认快捷方式账号</span>
-                    <input type="text" id="cfg-globalAccount" />
-                  </label>
                   <div class="field-pair">
                     <label class="field">
                       <span>国服启动语言（留空=保持）</span>
@@ -369,7 +376,7 @@
               <div class="card-section-title">常用维护</div>
               <div class="maint-grid">
                 <button id="btn-mount-quick" type="button" class="btn btn-secondary btn-sm">
-                  <svg class="uac-shield-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L2.5 3.6V7.7C2.5 11.1 4.9 13.7 8 14.7C11.1 13.7 13.5 11.1 13.5 7.7V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 3.2V13.1" stroke="currentColor" stroke-width="1.1" opacity="0.65"/></svg>
+                  <svg class="uac-shield-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg>
                   <span>挂载 VHDX 文件夹</span>
                 </button>
                 <button id="btn-close-bnet" type="button" class="btn btn-secondary btn-sm">优雅关闭战网</button>
@@ -386,11 +393,11 @@
               <div id="automount-status-desc" class="card-sub">开机时由 Windows 计划任务以 SYSTEM 权限静默挂载 VHDX 文件夹（含异常断电脏日志自动恢复），日常使用免重复弹管理员授权。</div>
               <div class="btn-row" style="margin-top:10px;">
                 <button id="btn-automount-enable" type="button" class="btn btn-primary btn-sm" data-busy-lock>
-                  <svg class="uac-shield-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L2.5 3.6V7.7C2.5 11.1 4.9 13.7 8 14.7C11.1 13.7 13.5 11.1 13.5 7.7V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 3.2V13.1" stroke="currentColor" stroke-width="1.1" opacity="0.65"/></svg>
+                  <svg class="uac-shield-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg>
                   <span id="btn-automount-enable-text">开启开机自动挂载</span>
                 </button>
                 <button id="btn-automount-disable" type="button" class="btn btn-secondary btn-sm hidden" data-busy-lock>
-                  <svg class="uac-shield-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L2.5 3.6V7.7C2.5 11.1 4.9 13.7 8 14.7C11.1 13.7 13.5 11.1 13.5 7.7V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 3.2V13.1" stroke="currentColor" stroke-width="1.1" opacity="0.65"/></svg>
+                  <svg class="uac-shield-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg>
                   <span>关闭自动挂载</span>
                 </button>
               </div>
@@ -415,7 +422,7 @@
                   <div class="tool-title">1. 新建 VHDX 文件夹（自动适配 ReFS / 差分）</div>
                   <div class="card-sub">支持 ReFS Dev Drive 时优先新建 ReFS VHDX；Win10、较早 Win11 或 ReFS 创建失败时自动降级为差分基线 VHDX（NTFS），无盘符挂载到空 NTFS 文件夹。</div>
                   <button id="btn-create-vhdx" type="button" class="btn btn-secondary btn-sm">
-                    <svg class="uac-shield-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L2.5 3.6V7.7C2.5 11.1 4.9 13.7 8 14.7C11.1 13.7 13.5 11.1 13.5 7.7V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 3.2V13.1" stroke="currentColor" stroke-width="1.1" opacity="0.65"/></svg>
+                    <svg class="uac-shield-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg>
                     <span>新建并挂载 VHDX</span>
                   </button>
                 </div>
@@ -427,7 +434,10 @@
                 <div class="tool-item">
                   <div class="tool-title">3. 双服迁移 + SHA256 全量校验</div>
                   <div class="card-sub">ReFS 模式执行卷内块克隆迁移；差分模式将国服写入只读基线盘并创建国服/国际服双差分盘、智能零写入覆盖国际服（均不改动原源目录）。</div>
-                  <button id="btn-migrate" type="button" class="btn btn-warn btn-sm">开始双服迁移</button>
+                  <button id="btn-migrate" type="button" class="btn btn-warn btn-sm">
+                    <svg id="uac-btn-migrate" class="uac-shield-icon hidden" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg>
+                    <span>开始双服迁移</span>
+                  </button>
                 </div>
                 <div class="tool-item">
                   <div class="tool-title">4. 赛季更新后双服块克隆去重（仅 ReFS）</div>
@@ -579,7 +589,7 @@
               <div class="wiz-welcome-actions">
                 <button id="btn-wiz3-prev" type="button" class="btn btn-ghost">← 上一步</button>
                 <button id="btn-wiz3-next" type="button" class="btn btn-primary" data-busy-lock>
-                  <svg class="uac-shield-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L2.5 3.6V7.7C2.5 11.1 4.9 13.7 8 14.7C11.1 13.7 13.5 11.1 13.5 7.7V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 3.2V13.1" stroke="currentColor" stroke-width="1.1" opacity="0.65"/></svg>
+                  <svg class="uac-shield-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg>
                   <span>开始迁移游戏文件 →</span>
                 </button>
               </div>
@@ -618,7 +628,10 @@
 
               <div class="wiz-welcome-actions">
                 <button id="btn-wiz4-prev" type="button" class="btn btn-ghost">← 上一步</button>
-                <button id="btn-wiz4-retry" type="button" class="btn btn-secondary hidden">重试迁移</button>
+                <button id="btn-wiz4-retry" type="button" class="btn btn-secondary hidden">
+                  <svg class="uac-shield-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg>
+                  <span>重试迁移</span>
+                </button>
                 <button id="btn-wiz4-next" type="button" class="btn btn-primary" disabled>下一步 →</button>
               </div>
             </div>
@@ -660,21 +673,21 @@
                 <div id="wiz5-accounts-list" class="account-list"></div>
               </div>
 
-              <div class="wiz5-finish-checks">
-                <label class="checkbox-label wiz5-shortcut-check">
-                  <input type="checkbox" id="wiz5-create-shortcuts" checked />
-                  <span>创建桌面快捷方式（国服 / 国际服一键启动）</span>
-                </label>
-                <label class="checkbox-label wiz5-shortcut-check">
-                  <input type="checkbox" id="wiz5-enable-automount" checked />
-                  <span id="wiz5-automount-label">开启开机自动挂载 VHDX（重启后静默挂载，日常切服免管理员弹窗 · 需一次授权）</span>
-                </label>
-              </div>
+              <label class="checkbox-label wiz5-shortcut-check">
+                <input type="checkbox" id="wiz5-create-shortcuts" checked />
+                <span>创建桌面快捷方式（国服 / 国际服一键启动）</span>
+              </label>
 
               <div class="wiz-welcome-actions">
                 <button id="btn-wiz5-prev" type="button" class="btn btn-ghost">← 上一步</button>
-                <button id="btn-wiz5-skip" type="button" class="btn btn-ghost">跳过，稍后添加</button>
-                <button id="btn-wiz5-done" type="button" class="btn btn-primary">完成安装</button>
+                <button id="btn-wiz5-skip" type="button" class="btn btn-ghost">
+                  <svg id="uac-wiz5-skip" class="uac-shield-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg>
+                  <span>跳过，稍后添加</span>
+                </button>
+                <button id="btn-wiz5-done" type="button" class="btn btn-primary">
+                  <svg id="uac-wiz5-done" class="uac-shield-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg>
+                  <span>完成安装</span>
+                </button>
               </div>
             </div>
           </div>
@@ -742,7 +755,10 @@
               </div>
 
               <div class="wiz-step-actions">
-                <button id="btn-run-uninstall" type="button" class="btn btn-danger" data-busy-lock>执行卸载 / 清理</button>
+                <button id="btn-run-uninstall" type="button" class="btn btn-danger" data-busy-lock>
+                  <svg id="uac-run-uninstall" class="uac-shield-icon hidden" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg>
+                  <span>执行卸载 / 清理</span>
+                </button>
               </div>
             </div>
 
@@ -761,7 +777,10 @@
     <!-- BOTTOM ACTION FOOTER (PRIMARY VIEW ONLY) -->
     <footer id="main-footer" class="main-footer">
       <div class="footer-inner">
-        <button id="btn-force-kill-game" type="button" class="btn btn-danger-outline btn-sm" title="强制结束 Overwatch.exe 与 NeacLoader.exe（解决国服授权失败卡在“正在游戏中”）">强制关闭游戏</button>
+        <button id="btn-force-kill-game" type="button" class="btn btn-danger-outline btn-sm" title="强制结束 Overwatch.exe 与 NeacLoader.exe（解决国服授权失败卡在“正在游戏中”）">
+          <svg class="uac-shield-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg>
+          <span>强制关闭游戏</span>
+        </button>
       </div>
     </footer>
   </div>
@@ -778,7 +797,10 @@
       </p>
       <div class="modal-actions">
         <button id="btn-kill-modal-cancel" type="button" class="btn btn-ghost btn-sm">暂不关闭</button>
-        <button id="btn-kill-modal-confirm" type="button" class="btn btn-danger btn-sm">强制关闭游戏</button>
+        <button id="btn-kill-modal-confirm" type="button" class="btn btn-danger btn-sm">
+          <svg class="uac-shield-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#uac-shield"></use></svg>
+          <span id="btn-kill-modal-confirm-text">强制关闭游戏</span>
+        </button>
       </div>
     </div>
   </div>

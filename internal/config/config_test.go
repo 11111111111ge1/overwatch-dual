@@ -1,6 +1,7 @@
 package config
 
 import (
+	"golang.org/x/sys/windows"
 	"os"
 	"path/filepath"
 	"strings"
@@ -291,5 +292,63 @@ func TestLoadAutoImportsPSD1(t *testing.T) {
 	}
 	if _, err := os.Stat(cfgPath); err != nil {
 		t.Fatalf("expected config.json to be persisted after PSD1 import: %v", err)
+	}
+}
+
+func TestSavePreservesCorruptExistingConfig(t *testing.T) {
+	isolateConfigEnv(t)
+	cfg := DefaultConfig()
+	if err := Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"{bad json", "null", "{\"capacityGiB\":1}"} {
+		path := DefaultConfigPath()
+		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if loaded, _, err := Load(); err == nil || loaded.CapacityGiB != DefaultConfig().CapacityGiB {
+			t.Fatal("invalid config did not return default with a blocking error")
+		}
+		if err := Save(cfg); err == nil {
+			t.Fatal("Save accepted invalid existing settings")
+		}
+		if raw, err := os.ReadFile(path); err != nil || string(raw) != bad {
+			t.Fatal("damaged config overwritten", err)
+		}
+	}
+}
+
+func TestWriteFileAtomicFailurePreservesOriginal(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "中文设置.json")
+	if err := os.WriteFile(path, []byte("original fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Sharing READ only prevents Windows from replacing this file while the fixture handle is open.
+	h, err := windows.CreateFile(ptr, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaceErr := WriteFileAtomic(path, []byte("new fixture"))
+	windows.CloseHandle(h)
+	if replaceErr == nil {
+		t.Fatal("replace unexpectedly succeeded on locked file")
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != "original fixture" {
+		t.Fatal("original lost on failed replacement", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("temporary file leaked: %#v %v", entries, err)
+	}
+	if err := WriteFileAtomic(path, []byte("new fixture")); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != "new fixture" {
+		t.Fatal("unlocked replacement failed", err)
 	}
 }

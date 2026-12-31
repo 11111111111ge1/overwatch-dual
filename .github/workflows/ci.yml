@@ -18,11 +18,19 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run unit tests
-        run: go test -v -count=1 ./...
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Run go vet
         run: go vet ./...
+
+      - name: Run Go unit, integration & system tests
+        run: go test -v -count=1 -cover ./...
+
+      - name: Run frontend contract & preview system tests
+        run: node --test tests/frontend.test.mjs
 
       - name: Verify production build
         run: |

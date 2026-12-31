@@ -11,9 +11,18 @@ import (
 	"strings"
 	"time"
 
+	"overwatch-dual-gui/internal/battlenet"
 	"overwatch-dual-gui/internal/config"
-	"overwatch-dual-gui/internal/winapi"
+
+	"golang.org/x/sys/windows"
 )
+
+func uint64Diff(before, after uint64) int64 {
+	if before >= after {
+		return int64(before - after)
+	}
+	return -int64(after - before)
+}
 
 // PreflightReport summarizes environment readiness for deploying or running Dual Overwatch via VHDX folder mount.
 type PreflightReport struct {
@@ -98,8 +107,17 @@ func RunPreflight(cfg config.Config) PreflightReport {
 
 // MountVHDX mounts an existing ReFS or Differencing VHDX into the configured NTFS folder mount point (no drive letter) via UAC RunAs.
 func MountVHDX(cfg config.Config, logFn func(string)) error {
+	unlock, err := lockDeployment(cfg)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return mountVHDXLocked(cfg, logFn)
+}
+
+func mountVHDXLocked(cfg config.Config, logFn func(string)) error {
 	if DetectedStorageMode(cfg) == config.StorageModeDiff {
-		return MountDiffVHDX(cfg, "", logFn)
+		return mountDiffVHDXLocked(cfg, "", logFn)
 	}
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -107,6 +125,16 @@ func MountVHDX(cfg config.Config, logFn func(string)) error {
 	vhdx := cfg.VHDXPath()
 	if _, err := os.Stat(vhdx); err != nil {
 		return fmt.Errorf("未找到虚拟磁盘文件：%s", vhdx)
+	}
+	if vol := getVolumeInfoFn(cfg.MountRoot()); vol.Ready {
+		if _, err := AssertReFSVolume(cfg); err != nil {
+			return err
+		}
+		logFn("目标 ReFS 镜像已挂载，无需重新操作磁盘。")
+		return nil
+	}
+	if err := waitUntilIdleFn(false, 2*time.Second, logFn); err != nil {
+		return err
 	}
 	mountDir := cfg.EffectiveMountDir()
 	hostVol := getHostVolumeInfoFn(filepath.Dir(mountDir))
@@ -147,7 +175,7 @@ exit 0
 `, psMountHelpers, escapePS(vhdx), escapePS(mountDir), escapePS(cfg.VolumeLabel), escapePS(dpFile), cfg.CapacityGiB)
 
 	tmpScript := filepath.Join(os.TempDir(), fmt.Sprintf("ow-mount-%d.ps1", time.Now().UnixNano()))
-	if err := os.WriteFile(tmpScript, []byte(script), 0o600); err != nil {
+	if err := writePSScript(tmpScript, script); err != nil {
 		return err
 	}
 	defer os.Remove(tmpScript)
@@ -171,6 +199,11 @@ exit 0
 // In "auto" mode, it uses ReFS Dev Drive VHDX when supported, and automatically falls back to
 // Differencing VHDX (NTFS) if the OS lacks Dev Drive support or if ReFS creation fails.
 func CreateVHDX(cfg config.Config, logFn func(string)) error {
+	unlock, err := lockDeployment(cfg)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := validateNewVHDXPrechecks(cfg); err != nil {
 		return err
 	}
@@ -185,7 +218,15 @@ func CreateVHDX(cfg config.Config, logFn func(string)) error {
 			logFn("当前 Windows 不支持 ReFS Dev Drive，自动切换为差分 VHDX（NTFS）模式（兼容 Win10/11）…")
 			return createDiffBaseVHDX(cfg, logFn)
 		}
-		return createReFSWithAutoFallback(cfg, logFn)
+		if err := createReFSWithAutoFallback(cfg, logFn); err != nil {
+			return err
+		}
+		if DetectedStorageMode(cfg) == config.StorageModeReFS {
+			// Only this uninterrupted create-and-probe operation owns the fresh disk.
+			_, err := testBlockCloneLocked(cfg, true, logFn)
+			return err
+		}
+		return nil
 	}
 
 	// Explicit StorageModeReFS: strictly create ReFS Dev Drive VHDX without silent fallback
@@ -207,8 +248,12 @@ $mItem=Get-Item -LiteralPath $normMount -Force
 if($mItem.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Mount folder is already a reparse point'}
 if(@(Get-ChildItem -LiteralPath $normMount -Force).Count -gt 0){throw 'Mount folder must be empty'}
 @(("create vdisk file=" + '"' + $vhd + '"' + " maximum=$($capacity/1MB) type=expandable"),'exit') | Set-Content -LiteralPath $dp -Encoding ASCII
-& (Join-Path $env:WINDIR 'System32\diskpart.exe') /s $dp
-if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $vhd)){throw 'VHD creation failed'}
+try {
+  & (Join-Path $env:WINDIR 'System32\diskpart.exe') /s $dp
+  if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $vhd)){throw 'VHD creation failed'}
+} finally {
+  if(Test-Path -LiteralPath $dp){Remove-Item -LiteralPath $dp -Force -ErrorAction SilentlyContinue}
+}
 $img=Mount-DiskImage -ImagePath $vhd -StorageType VHDX -NoDriveLetter -PassThru
 $disks=@($img|Get-Disk)
 if($disks.Count -ne 1){throw 'Virtual disk association not unique'}
@@ -229,7 +274,7 @@ exit 0
 `, escapePS(vhdx), escapePS(dpFile), escapePS(mountDir), escapePS(cfg.VolumeLabel), cfg.CapacityGiB)
 
 	tmpScript := filepath.Join(os.TempDir(), fmt.Sprintf("ow-create-%d.ps1", time.Now().UnixNano()))
-	if err := os.WriteFile(tmpScript, []byte(script), 0o600); err != nil {
+	if err := writePSScript(tmpScript, script); err != nil {
 		return err
 	}
 	defer os.Remove(tmpScript)
@@ -251,8 +296,17 @@ exit 0
 
 // TestBlockClone runs the 64 MiB random-file ReFS CoW block-cloning + write-isolation self-test.
 // In Differencing VHDX mode, it verifies NTFS mount writability and diskpart availability instead.
-// In "auto" mode on an unmigrated ReFS VHDX, if block cloning fails to save space, it automatically falls back to Differencing VHDX.
+// A stand-alone self-test must never replace or detach an existing volume.
 func TestBlockClone(cfg config.Config, logFn func(string)) (string, error) {
+	unlock, err := lockDeployment(cfg)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	return testBlockCloneLocked(cfg, false, logFn)
+}
+
+func testBlockCloneLocked(cfg config.Config, fresh bool, logFn func(string)) (string, error) {
 	if DetectedStorageMode(cfg) == config.StorageModeDiff {
 		if _, err := AssertDiffVolume(cfg); err != nil {
 			return "", err
@@ -276,19 +330,23 @@ func TestBlockClone(cfg config.Config, logFn func(string)) (string, error) {
 	if err := waitUntilIdleFn(false, 2*time.Second, logFn); err != nil {
 		return "", err
 	}
-	testDir := filepath.Join(cfg.EffectiveMountDir(), fmt.Sprintf("block-clone-test-%d", time.Now().UnixNano()))
-	dirA := filepath.Join(testDir, "a")
-	dirB := filepath.Join(testDir, "b")
-	if err := os.MkdirAll(dirA, 0o755); err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(dirB, 0o755); err != nil {
-		_ = os.RemoveAll(testDir)
+	testDir, err := os.MkdirTemp(cfg.EffectiveMountDir(), "block-clone-test-")
+	if err != nil {
 		return "", err
 	}
 	defer func() {
-		_ = os.RemoveAll(testDir)
+		if testDir != "" {
+			_ = os.RemoveAll(testDir)
+		}
 	}()
+	dirA := filepath.Join(testDir, "a")
+	dirB := filepath.Join(testDir, "b")
+	if err := os.Mkdir(dirA, 0o755); err != nil {
+		return "", err
+	}
+	if err := os.Mkdir(dirB, 0o755); err != nil {
+		return "", err
+	}
 
 	srcFile := filepath.Join(dirA, "test.bin")
 	dstFile := filepath.Join(dirB, "test.bin")
@@ -323,6 +381,9 @@ func TestBlockClone(cfg config.Config, logFn func(string)) (string, error) {
 		return "", fmt.Errorf("robocopy 复制失败（exit=%d err=%v）", exitCode, err)
 	}
 	afterFree := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
+	if beforeFree == 0 || afterFree == 0 {
+		return "", fmt.Errorf("无法确认卷可用空间，停止自检")
+	}
 	var delta int64
 	if beforeFree >= afterFree {
 		delta = int64(beforeFree - afterFree)
@@ -341,39 +402,42 @@ func TestBlockClone(cfg config.Config, logFn func(string)) (string, error) {
 		return "", err
 	}
 	b1 := make([]byte, 1)
-	_, _ = df.ReadAt(b1, 0)
+	if _, err = df.ReadAt(b1, 0); err != nil {
+		df.Close()
+		return "", err
+	}
 	b1[0] ^= 1
-	_, _ = df.WriteAt(b1, 0)
-	df.Close()
-
-	srcHashAfter, _ := sha256File(srcFile)
-	dstHashAfter, _ := sha256File(dstFile)
+	if _, err = df.WriteAt(b1, 0); err != nil {
+		df.Close()
+		return "", err
+	}
+	if err = df.Close(); err != nil {
+		return "", err
+	}
+	srcHashAfter, err := sha256File(srcFile)
+	if err != nil {
+		return "", err
+	}
+	dstHashAfter, err := sha256File(dstFile)
+	if err != nil {
+		return "", err
+	}
 	if srcHashAfter != oldHash || dstHashAfter == oldHash {
 		return "", fmt.Errorf("写时复制隔离验证失败！修改副本影响了源文件")
 	}
 
 	summary := fmt.Sprintf("64 MiB 随机文件同卷克隆物理增量 = %d 字节（%.2f MiB），写时复制隔离通过", delta, float64(delta)/(1024*1024))
 	logFn(summary)
-	if delta < 0 || delta > 4*1024*1024 {
-		// In auto mode with no migrated game directories yet, automatically fall back to Differencing VHDX
-		if cfg.EffectiveStorageModePref() == config.StorageModeAuto {
-			hasGameDirs := false
-			for _, p := range []string{activeDirFn(cfg), cnDirFn(cfg), globalDirFn(cfg)} {
-				if _, statErr := os.Stat(p); statErr == nil {
-					hasGameDirs = true
-					break
-				}
+	if delta > 4*1024*1024 {
+		if fresh && cfg.EffectiveStorageModePref() == config.StorageModeAuto {
+			if err := os.RemoveAll(testDir); err != nil {
+				return summary, err
 			}
-			if !hasGameDirs {
-				// Clean up testDir before dismounting ReFS VHDX
-				_ = os.RemoveAll(testDir)
-				logFn(fmt.Sprintf("未检测到可靠的 ReFS 块克隆空间节省（增量 %d 字节），正在自动切换为差分 VHDX（NTFS）模式…", delta))
-				if fbErr := fallbackReFSToDiffVHDX(cfg, logFn); fbErr != nil {
-					return summary, fmt.Errorf("未检测到可靠的块克隆空间节省（增量 %d 字节），且自动降级差分 VHDX 失败：%w", delta, fbErr)
-				}
-				fbSummary := fmt.Sprintf("ReFS 块克隆未节省空间（增量 %.2f MiB），已自动切换为差分 VHDX（NTFS）模式并挂载基线盘，可直接继续迁移", float64(delta)/(1024*1024))
-				return fbSummary, nil
+			testDir = ""
+			if err := fallbackReFSToDiffVHDX(cfg, logFn); err != nil {
+				return summary, fmt.Errorf("块克隆未节省空间，已停止自动切换：%w", err)
 			}
+			return "新建 ReFS 盘未节省空间，已保留原镜像并切换为差分 VHDX（NTFS）", nil
 		}
 		return summary, fmt.Errorf("未检测到可靠的块克隆空间节省（增量 %d 字节），停止迁移", delta)
 	}
@@ -382,8 +446,13 @@ func TestBlockClone(cfg config.Config, logFn func(string)) (string, error) {
 
 // MigrateDualVersions executes dual-version migration for either ReFS VHDX or Differencing VHDX.
 func MigrateDualVersions(cfg config.Config, logFn func(string)) error {
+	unlock, err := lockDeployment(cfg)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if DetectedStorageMode(cfg) == config.StorageModeDiff {
-		return MigrateDualVersionsDiff(cfg, logFn)
+		return migrateDualVersionsDiffLocked(cfg, logFn)
 	}
 	if _, err := AssertReFSVolume(cfg); err != nil {
 		return err
@@ -392,8 +461,8 @@ func MigrateDualVersions(cfg config.Config, logFn func(string)) error {
 		return err
 	}
 	for _, p := range []string{cfg.ActiveDir(), cfg.CNDir(), cfg.GlobalDir()} {
-		if _, err := os.Stat(p); err == nil {
-			return fmt.Errorf("目标 ReFS 挂载文件夹内已存在游戏目录 %s，拒绝覆盖已有部署", p)
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			return fmt.Errorf("检测到已有或未完成的迁移目录 %s，已保留原数据，请核对目录或选择新运行目录继续迁移", p)
 		}
 	}
 	cnSt := ReadBuildInfo(cfg.CNSource)
@@ -405,6 +474,15 @@ func MigrateDualVersions(cfg config.Config, logFn func(string)) error {
 			cfg.CNSource, cnSt.Branch, cnSt.Error, cfg.GlobalSource, glSt.Branch, glSt.Error)
 	}
 
+	if err := writeMigrationRecord(cfg, refsMigrationPath(cfg), false); err != nil {
+		return fmt.Errorf("写入 ReFS 迁移进度失败：%w", err)
+	}
+	finish := func() error {
+		if _, err := AssertReFSVolume(cfg); err != nil {
+			return err
+		}
+		return writeMigrationRecord(cfg, refsMigrationPath(cfg), true)
+	}
 	beforeFree := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
 	if err := os.MkdirAll(cfg.CNDir(), 0o755); err != nil {
 		return err
@@ -428,11 +506,14 @@ func MigrateDualVersions(cfg config.Config, logFn func(string)) error {
 			return fmt.Errorf("ReFS 块克隆失败 (exit=%d): %v", code, err)
 		}
 		afterClone := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
-		cloneDelta := int64(afterCN - afterClone)
+		cloneDelta := uint64Diff(afterCN, afterClone)
 		logFn(fmt.Sprintf("初始块克隆物理增量：%.3f GiB（%d 字节）", float64(cloneDelta)/(1024*1024*1024), cloneDelta))
 
 		logFn("步骤 3/3：执行国服全文件 SHA256 校验与定点修复…")
 		if err := verifyAndRepairTree(cfg.CNSource, cfg.CNDir(), logFn); err != nil {
+			return err
+		}
+		if err := verifyAndRepairTree(cfg.CNDir(), cfg.GlobalDir(), logFn); err != nil {
 			return err
 		}
 		if err := writePendingInitState(cfg, PendingInitState{
@@ -444,8 +525,11 @@ func MigrateDualVersions(cfg config.Config, logFn func(string)) error {
 		if err := os.Rename(cfg.CNDir(), cfg.ActiveDir()); err != nil {
 			return fmt.Errorf("激活国服活动目录失败: %w", err)
 		}
+		if err := finish(); err != nil {
+			return err
+		}
 		afterAll := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
-		totalGiB := float64(beforeFree-afterAll) / (1024 * 1024 * 1024)
+		totalGiB := float64(uint64Diff(beforeFree, afterAll)) / (1024 * 1024 * 1024)
 		logFn(fmt.Sprintf("单源 ReFS 迁移完成！ReFS 总物理占用增量：%.3f GiB（后续首次登录国际服账号时将自动切到共享克隆目录并由战网增量更新）", totalGiB))
 		return nil
 	}
@@ -463,11 +547,14 @@ func MigrateDualVersions(cfg config.Config, logFn func(string)) error {
 			return fmt.Errorf("ReFS 块克隆失败 (exit=%d): %v", code, err)
 		}
 		afterClone := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
-		cloneDelta := int64(afterGL - afterClone)
+		cloneDelta := uint64Diff(afterGL, afterClone)
 		logFn(fmt.Sprintf("初始块克隆物理增量：%.3f GiB（%d 字节）", float64(cloneDelta)/(1024*1024*1024), cloneDelta))
 
 		logFn("步骤 3/3：执行国际服全文件 SHA256 校验与定点修复…")
 		if err := verifyAndRepairTree(cfg.GlobalSource, cfg.GlobalDir(), logFn); err != nil {
+			return err
+		}
+		if err := verifyAndRepairTree(cfg.GlobalDir(), cfg.CNDir(), logFn); err != nil {
 			return err
 		}
 		if err := writePendingInitState(cfg, PendingInitState{
@@ -479,8 +566,11 @@ func MigrateDualVersions(cfg config.Config, logFn func(string)) error {
 		if err := os.Rename(cfg.GlobalDir(), cfg.ActiveDir()); err != nil {
 			return fmt.Errorf("激活国际服活动目录失败: %w", err)
 		}
+		if err := finish(); err != nil {
+			return err
+		}
 		afterAll := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
-		totalGiB := float64(beforeFree-afterAll) / (1024 * 1024 * 1024)
+		totalGiB := float64(uint64Diff(beforeFree, afterAll)) / (1024 * 1024 * 1024)
 		logFn(fmt.Sprintf("单源 ReFS 迁移完成！ReFS 总物理占用增量：%.3f GiB（后续首次登录国服账号时将自动切到共享克隆目录并由战网增量更新）", totalGiB))
 		return nil
 	}
@@ -496,7 +586,7 @@ func MigrateDualVersions(cfg config.Config, logFn func(string)) error {
 		return fmt.Errorf("ReFS 块克隆失败 (exit=%d): %v", code, err)
 	}
 	afterClone := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
-	cloneDelta := int64(afterCN - afterClone)
+	cloneDelta := uint64Diff(afterCN, afterClone)
 	logFn(fmt.Sprintf("初始块克隆物理增量：%.3f GiB（%d 字节）", float64(cloneDelta)/(1024*1024*1024), cloneDelta))
 
 	logFn("步骤 3/4：仅向新克隆的 Overwatch-Global 覆盖国际服差异文件…")
@@ -515,53 +605,81 @@ func MigrateDualVersions(cfg config.Config, logFn func(string)) error {
 		return fmt.Errorf("激活国服活动目录失败: %w", err)
 	}
 
+	if err := writePendingInitState(cfg, PendingInitState{}); err != nil {
+		return err
+	}
+	if err := finish(); err != nil {
+		return err
+	}
 	afterAll := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
-	totalGiB := float64(beforeFree-afterAll) / (1024 * 1024 * 1024)
+	totalGiB := float64(uint64Diff(beforeFree, afterAll)) / (1024 * 1024 * 1024)
 	logFn(fmt.Sprintf("双服迁移与 SHA256 全量校验完成！ReFS 总物理占用增量：%.3f GiB", totalGiB))
 	_, _ = EnsureExeInRuntimeDir(cfg, logFn)
 	return nil
 }
 
-// EnsureExeInRuntimeDir copies the running executable into cfg.RuntimeDir (option A: safe copy, no self-delete).
-// Returns the path to use when creating shortcuts. If already inside RuntimeDir or copy fails, falls back gracefully.
+// EnsureExeInRuntimeDir returns the persistent copy used by both shortcuts and the boot task.
+// Never overwrite a different installed binary from a stale copy in Downloads.
 func EnsureExeInRuntimeDir(cfg config.Config, logFn func(string)) (string, error) {
-	exePath, err := os.Executable()
+	exePath, err := currentExePathFn()
 	if err != nil {
 		return "", err
 	}
-	exePath, _ = filepath.Abs(exePath)
-	rtDir := strings.TrimSpace(cfg.RuntimeDir)
-	if rtDir == "" {
+	if !filepath.IsAbs(cfg.RuntimeDir) || !filepath.IsAbs(exePath) {
+		return "", fmt.Errorf("程序和运行目录必须使用绝对路径")
+	}
+	targetExe := filepath.Join(cfg.RuntimeDir, filepath.Base(exePath))
+	if strings.EqualFold(filepath.Clean(exePath), targetExe) {
 		return exePath, nil
 	}
-	rtDir, _ = filepath.Abs(rtDir)
-	if strings.EqualFold(filepath.Clean(filepath.Dir(exePath)), filepath.Clean(rtDir)) {
-		return exePath, nil
-	}
-	if err := os.MkdirAll(rtDir, 0o755); err != nil {
-		if logFn != nil {
-			logFn(fmt.Sprintf("提示：无法创建运行目录 %s（将使用当前程序路径）：%v", rtDir, err))
+	if fi, err := os.Lstat(targetExe); err == nil {
+		if !fi.Mode().IsRegular() {
+			return "", fmt.Errorf("安装目录中的程序不是普通文件：%s", targetExe)
 		}
-		return exePath, nil
+		srcHash, err := sha256File(exePath)
+		if err != nil {
+			return "", err
+		}
+		dstHash, err := sha256File(targetExe)
+		if err != nil {
+			return "", err
+		}
+		if srcHash != dstHash {
+			return "", fmt.Errorf("安装目录已有不同版本的程序，已保留该文件。请从安装目录启动后重试：%s", targetExe)
+		}
+		return targetExe, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
 	}
-	targetExe := filepath.Join(rtDir, filepath.Base(exePath))
-	tmpExe := targetExe + ".tmp"
+	if err := os.MkdirAll(cfg.RuntimeDir, 0o755); err != nil {
+		return "", fmt.Errorf("无法创建运行目录：%w", err)
+	}
+	tmp, err := os.CreateTemp(cfg.RuntimeDir, ".manager-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpExe := tmp.Name()
+	defer os.Remove(tmpExe)
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
 	if err := copyFile(exePath, tmpExe); err != nil {
-		_ = os.Remove(tmpExe)
-		if logFn != nil {
-			logFn(fmt.Sprintf("提示：未能复制程序到安装目录（将使用当前路径创建快捷方式）：%v", err))
-		}
-		return exePath, nil
+		return "", fmt.Errorf("未能复制程序到安装目录：%w", err)
 	}
-	if err := winapi.ReplaceFileAtomic(tmpExe, targetExe); err != nil {
-		_ = os.Remove(tmpExe)
-		if logFn != nil {
-			logFn(fmt.Sprintf("提示：未能更新安装目录中的程序副本（将使用当前路径）：%v", err))
-		}
-		return exePath, nil
+	// MoveFile, unlike os.Rename, fails if another instance has just installed a copy.
+	src, err := windows.UTF16PtrFromString(tmpExe)
+	if err != nil {
+		return "", err
+	}
+	dst, err := windows.UTF16PtrFromString(targetExe)
+	if err != nil {
+		return "", err
+	}
+	if err := windows.MoveFile(src, dst); err != nil {
+		return "", fmt.Errorf("未能保存安装目录中的程序副本：%w", err)
 	}
 	if logFn != nil {
-		logFn(fmt.Sprintf("已将程序复制到安装目录：%s（原位置文件已保留，可自行删除）", targetExe))
+		logFn("已将程序复制到安装目录：" + targetExe + "。请从安装目录启动以使用该副本。")
 	}
 	return targetExe, nil
 }
@@ -601,7 +719,7 @@ foreach ($it in $items) {
 }
 `, escapePS(cnLnkName), escapePS(glLnkName), escapePS(desktop), escapePS(exePath), escapePS(filepath.Dir(exePath)), escapePS(iconLoc))
 
-	out, code, err := winapi.RunHiddenCommand("powershell.exe", "-NoProfile", "-Command", script)
+	out, code, err := runHiddenCommandFn("powershell.exe", "-NoProfile", "-Command", script)
 	if err != nil || code != 0 {
 		return fmt.Errorf("创建桌面快捷方式失败: %s %v", strings.TrimSpace(out), err)
 	}
@@ -611,6 +729,14 @@ foreach ($it in $items) {
 
 // CreateAccountDesktopShortcut creates a one-click desktop shortcut for a specific (account, regionCode) pair.
 func CreateAccountDesktopShortcut(cfg config.Config, account, regionCode, note string, logFn func(string)) error {
+	acc := strings.TrimSpace(account)
+	if acc == "" || strings.ContainsAny(acc, "\r\n\",") || len(acc) > 128 {
+		return fmt.Errorf("账号不能为空且不能包含非法字符")
+	}
+	normRegion, err := battlenet.NormalizeRegion(regionCode)
+	if err != nil {
+		return err
+	}
 	exePath, err := EnsureExeInRuntimeDir(cfg, logFn)
 	if err != nil {
 		return err
@@ -622,14 +748,14 @@ func CreateAccountDesktopShortcut(cfg config.Config, account, regionCode, note s
 	}
 	label := strings.TrimSpace(note)
 	if label == "" {
-		label = account
+		label = acc
 	}
 	// Sanitize filename chars
 	for _, bad := range []string{`\`, `/`, `:`, `*`, `?`, `"`, `<`, `>`, `|`} {
 		label = strings.ReplaceAll(label, bad, "_")
 	}
-	lnkName := fmt.Sprintf("守望先锋-%s-%s.lnk", strings.ToUpper(strings.TrimSpace(regionCode)), label)
-	args := fmt.Sprintf(`--switch-account "%s" --region %s`, account, strings.ToUpper(strings.TrimSpace(regionCode)))
+	lnkName := fmt.Sprintf("守望先锋-%s-%s.lnk", normRegion, label)
+	args := fmt.Sprintf(`--switch-account "%s" --region %s`, acc, normRegion)
 
 	script := fmt.Sprintf(`$ErrorActionPreference='Stop'
 $sh = New-Object -ComObject WScript.Shell
@@ -641,7 +767,7 @@ $lnk.IconLocation = '%s'
 $lnk.Save()
 `, escapePS(desktop), escapePS(lnkName), escapePS(exePath), escapePS(args), escapePS(filepath.Dir(exePath)), escapePS(iconLoc))
 
-	out, code, err := winapi.RunHiddenCommand("powershell.exe", "-NoProfile", "-Command", script)
+	out, code, err := runHiddenCommandFn("powershell.exe", "-NoProfile", "-Command", script)
 	if err != nil || code != 0 {
 		return fmt.Errorf("创建账号桌面快捷方式失败: %s %v", strings.TrimSpace(out), err)
 	}

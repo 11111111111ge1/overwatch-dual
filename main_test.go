@@ -1,6 +1,13 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"overwatch-dual-gui/internal/config"
+)
 
 func TestParseStartupArgs(t *testing.T) {
 	cases := []struct {
@@ -128,4 +135,36 @@ func TestParseAutoMountArgs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunAutoMountMode(t *testing.T) {
+	t.Run("missing config returns exit 1 and writes log", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "missing-config.json")
+		if code := runAutoMountMode(cfgPath); code != 1 {
+			t.Fatalf("expected exit 1 for missing config, got %d", code)
+		}
+		logRaw, err := os.ReadFile(filepath.Join(dir, "auto-mount.log"))
+		if err != nil || !strings.Contains(string(logRaw), "加载配置失败") {
+			t.Fatalf("expected auto-mount.log with load error, err=%v content=%q", err, string(logRaw))
+		}
+	})
+
+	t.Run("config without deployed VHDX skips cleanly with exit 0", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("OVERWATCH_DUAL_CONFIG_DIR", dir)
+		cfg := config.DefaultConfig()
+		cfg.RuntimeDir = filepath.Join(dir, "runtime")
+		cfg.MountDir = filepath.Join(cfg.RuntimeDir, "Mount")
+		if err := config.Save(cfg); err != nil {
+			t.Fatalf("Save config failed: %v", err)
+		}
+		if code := runAutoMountMode(filepath.Join(dir, "config.json")); code != 0 {
+			t.Fatalf("expected exit 0 when no VHDX deployed, got %d", code)
+		}
+		logRaw, err := os.ReadFile(filepath.Join(dir, "auto-mount.log"))
+		if err != nil || !strings.Contains(string(logRaw), "未检测到已部署的 VHDX") {
+			t.Fatalf("expected skip message in auto-mount.log, err=%v content=%q", err, string(logRaw))
+		}
+	})
 }

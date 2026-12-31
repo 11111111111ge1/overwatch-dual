@@ -10,6 +10,7 @@ import (
 
 	"overwatch-dual-gui/internal/config"
 	"overwatch-dual-gui/internal/refs"
+	"overwatch-dual-gui/internal/updater"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -19,6 +20,15 @@ import (
 
 //go:embed all:frontend/dist
 var assets embed.FS
+
+// ConfirmUpdateReady runs only after the frontend has loaded its initial state.
+func (a *App) ConfirmUpdateReady() error {
+	if err := updater.ConfirmUpdateReady(); err != nil {
+		a.emitLog("err", "无法确认更新已启动："+err.Error())
+		return err
+	}
+	return nil
+}
 
 func parseAutoMountArgs(args []string) (autoMount bool, configPath string) {
 	for i := 0; i < len(args); i++ {
@@ -45,7 +55,7 @@ func runAutoMountMode(configPath string) int {
 	logLine := func(level, msg string) {
 		_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
 		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-			_, _ = fmt.Fprintf(f, "%s [%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), level, msg)
+			_, _ = fmt.Fprintf(f, "%s [%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), level, privateLogText(msg))
 			f.Close()
 		}
 	}
@@ -125,11 +135,11 @@ func main() {
 	}
 
 	err := wails.Run(&options.App{
-		Title:     "守望先锋双服 ReFS & 多账号管理器",
-		Width:     width,
-		Height:    height,
-		MinWidth:  420,
-		MinHeight: 560,
+		Title:            "守望先锋双服 ReFS & 多账号管理器",
+		Width:            width,
+		Height:           height,
+		MinWidth:         420,
+		MinHeight:        560,
 		BackgroundColour: &options.RGBA{R: 21, G: 23, B: 30, A: 255},
 		AssetServer: &assetserver.Options{
 			Assets: assets,

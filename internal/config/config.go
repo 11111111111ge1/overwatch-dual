@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"overwatch-dual-gui/internal/winapi"
 )
 
 // Storage mode constants.
@@ -101,7 +103,7 @@ func DefaultConfig() Config {
 		GlobalBranch:            "kr",
 		CNRegion:                "CN",
 		GlobalRegion:            "TW",
-		EnableAccountSwitch:     false,
+		EnableAccountSwitch:     true,
 		EnableAuthSnapshot:      false,
 		AutoCloseBattleNet:      true,
 		DebugMode:               false,
@@ -264,14 +266,18 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.CNBranch) == "" || strings.TrimSpace(c.GlobalBranch) == "" || c.CNBranch == c.GlobalBranch {
 		return fmt.Errorf("国服与国际服分支名不能为空且必须不同")
 	}
-	if strings.TrimSpace(c.CNRegion) == "" || strings.TrimSpace(c.GlobalRegion) == "" {
-		return fmt.Errorf("区服代码不能为空")
+	for _, region := range []string{c.CNRegion, c.GlobalRegion} {
+		switch strings.ToUpper(strings.TrimSpace(region)) {
+		case "CN", "TW", "KR", "US", "EU":
+		default:
+			return fmt.Errorf("区服代码无效（支持 CN / TW / KR / US / EU）")
+		}
 	}
 	if strings.TrimSpace(c.Launcher) == "" || !filepath.IsAbs(c.Launcher) {
 		return fmt.Errorf("战网启动器路径必须是绝对路径")
 	}
 	for _, acc := range []string{c.CNAccount, c.GlobalAccount} {
-		if strings.ContainsAny(acc, "\r\n\",") || len(acc) > 128 {
+		if strings.ContainsAny(acc, "\r\n\",\x00") || len(acc) > 128 {
 			return fmt.Errorf("账号标识符包含非法字符或过长")
 		}
 	}
@@ -293,12 +299,18 @@ func LoadFromPath(cfgPath string) (Config, error) {
 	// Clear MountDir before unmarshaling so legacy configs without "mountDir" derive from their own runtimeDir.
 	cfg.MountDir = ""
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return cfg, fmt.Errorf("解析配置文件失败: %w", err)
+		return DefaultConfig(), fmt.Errorf("解析配置文件失败: %w", err)
+	}
+	if strings.TrimSpace(string(data)) == "null" {
+		return DefaultConfig(), fmt.Errorf("配置内容为空")
 	}
 	if strings.TrimSpace(cfg.RuntimeDir) != "" {
 		cfg.RuntimeDir = filepath.Clean(strings.TrimSpace(cfg.RuntimeDir))
 	}
 	cfg.MountDir = cfg.EffectiveMountDir()
+	if err := cfg.Validate(); err != nil {
+		return DefaultConfig(), fmt.Errorf("配置校验失败: %w", err)
+	}
 	cfg.StorageMode = cfg.EffectiveStorageModePref()
 	return cfg, nil
 }
@@ -310,6 +322,8 @@ func Load() (Config, string, error) {
 	if _, err := os.Stat(cfgPath); err == nil {
 		cfg, loadErr := LoadFromPath(cfgPath)
 		return cfg, cfgPath, loadErr
+	} else if !os.IsNotExist(err) {
+		return DefaultConfig(), cfgPath, fmt.Errorf("检查配置文件失败: %w", err)
 	}
 
 	cfg := DefaultConfig()
@@ -321,8 +335,7 @@ func Load() (Config, string, error) {
 	candidates = append(candidates, filepath.Join(cfg.RuntimeDir, "settings.psd1"))
 	for _, p := range candidates {
 		if imported, ok := tryImportPSD1(p); ok {
-			_ = Save(imported)
-			return imported, cfgPath, nil
+			return imported, cfgPath, Save(imported)
 		}
 	}
 	return cfg, cfgPath, nil
@@ -342,6 +355,16 @@ func Save(cfg Config) error {
 		return err
 	}
 	cfgPath := DefaultConfigPath()
+	if info, err := os.Lstat(cfgPath); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("配置文件路径不是普通文件，已保留原件")
+		}
+		if _, err := LoadFromPath(cfgPath); err != nil {
+			return fmt.Errorf("当前设置文件无效，已保留原件：%w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
 		return err
 	}
@@ -349,7 +372,26 @@ func Save(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(cfgPath, data, 0o600)
+	return WriteFileAtomic(cfgPath, data)
+}
+
+// WriteFileAtomic flushes a sibling temporary file before replacing the original.
+func WriteFileAtomic(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".ow-config-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return winapi.ReplaceFileAtomic(f.Name(), path)
 }
 
 func tryImportPSD1(path string) (Config, bool) {

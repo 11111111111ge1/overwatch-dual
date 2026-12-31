@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // Build-time metadata injected via -ldflags.
@@ -509,6 +511,43 @@ func downloadOne(ctx context.Context, dlURL, destPath string, hintSize int64, cl
 	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
+// ConfirmUpdateReady signals the per-launch event created by the updater. Ordinary
+// starts have no event. Restrict the environment value to a GUID, never a path.
+func ConfirmUpdateReady() error {
+	const envKey = "OW_DUAL_UPDATE_ID"
+	id := os.Getenv(envKey)
+	if id == "" {
+		return nil
+	}
+	if _, err := hex.DecodeString(id); err != nil || len(id) != 32 {
+		return fmt.Errorf("更新标识无效")
+	}
+	name, err := windows.UTF16PtrFromString(`Local\OverwatchDual-UpdateReady-` + id)
+	if err != nil {
+		return err
+	}
+	h, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, name)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	if err := windows.SetEvent(h); err != nil {
+		return err
+	}
+	return os.Unsetenv(envKey)
+}
+
+// updateMutexName scopes replacement to one target executable, even if two
+// manager instances have separately staged updates.
+func updateMutexName(targetExe string) string {
+	absolute, err := filepath.Abs(targetExe)
+	if err != nil {
+		absolute = filepath.Clean(targetExe)
+	}
+	digest := sha256.Sum256([]byte(strings.ToLower(absolute)))
+	return `Global\OverwatchDual-Replace-` + hex.EncodeToString(digest[:])
+}
+
 // BuildReplaceScript generates a PowerShell script that waits for the current process to exit,
 // backs up the existing executable, replaces it with the verified new executable, verifies SHA-256,
 // relaunches the app, and automatically rolls back to the backup if replacement or verification fails.
@@ -522,46 +561,74 @@ $TargetExe = '%s'
 $StagedExe = '%s'
 $ExpectedHash = '%s'
 $LogPath = '%s'
+$MutexName = '%s'
 $BackupExe = "$TargetExe.bak"
+$updateID = [Guid]::NewGuid().ToString('N')
+if (Test-Path -LiteralPath $BackupExe) { $BackupExe = "$TargetExe.$updateID.bak" }
+$ready = $null
+$child = $null
+$backupReady = $false
+$canLaunch = $false
+$replaceLock = $null
+
+# The native SHA-256 API avoids dependence on PowerShell module auto-loading.
+function Get-UpdateSHA256([string]$path) {
+  $stream = [IO.File]::OpenRead($path)
+  try {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+  } finally { $stream.Dispose() }
+}
 
 function Write-UpdateLog([string]$msg) {
-  $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-  Add-Content -Path $LogPath -Value "[$ts] $msg" -Encoding UTF8 -ErrorAction SilentlyContinue
-}
-
-Write-UpdateLog "Updater started. Waiting for PID $OldPid to exit..."
-for ($i = 0; $i -lt 60; $i++) {
-  if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 250
-}
-
-if (Get-Process -Id $OldPid -ErrorAction SilentlyContinue) {
-  Write-UpdateLog "Process $OldPid still running after timeout; attempting graceful stop..."
-  Stop-Process -Id $OldPid -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Milliseconds 500
+  $ts = [DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss')
+  # Avoid leaking the Windows profile path in logs shared for troubleshooting.
+  $safeMsg = $msg -replace '(?i)([a-z]:[\\/]users[\\/])[^\\/\r\n]+', '$1***'
+  $safeMsg = $safeMsg -replace '[\r\n]', ' '
+  Add-Content -LiteralPath $LogPath -Value "[$ts] $safeMsg" -Encoding UTF8 -ErrorAction SilentlyContinue
 }
 
 try {
+  # Hold a named kernel object for the duration of this process, not a
+  # thread-owned mutex: PowerShell can run commands on different threads.
+  $createdNew = $false
+  $replaceLock = [Threading.Mutex]::new($false, $MutexName, [ref]$createdNew)
+  if (-not $createdNew) { throw "Another updater is already replacing this target" }
+  Write-UpdateLog "Updater started. Waiting for PID $OldPid to exit..."
+  for ($i = 0; $i -lt 60; $i++) {
+    if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
+  }
+
+  if (Get-Process -Id $OldPid -ErrorAction SilentlyContinue) {
+    throw "Original process did not exit. Leaving it running."
+  }
+  if (-not (Test-Path -LiteralPath $TargetExe -PathType Leaf)) {
+    throw "Original executable missing"
+  }
+  $canLaunch = $true
   if (-not (Test-Path -LiteralPath $StagedExe)) {
     throw "Staged update binary not found: $StagedExe"
   }
-  $stagedHash = (Get-FileHash -LiteralPath $StagedExe -Algorithm SHA256).Hash.ToLowerInvariant()
+  $stagedHash = (Get-UpdateSHA256 $StagedExe)
   if ($stagedHash -ne $ExpectedHash.ToLowerInvariant()) {
     throw "Staged binary SHA-256 mismatch: $stagedHash != $ExpectedHash"
   }
 
-  if (Test-Path -LiteralPath $BackupExe) {
-    Remove-Item -LiteralPath $BackupExe -Force -ErrorAction SilentlyContinue
+  $originalHash = (Get-UpdateSHA256 $TargetExe)
+  [IO.File]::Copy($TargetExe, $BackupExe, $false)
+  if ((Get-UpdateSHA256 $BackupExe) -ne $originalHash) {
+    throw "Backup verification failed"
   }
-  if (Test-Path -LiteralPath $TargetExe) {
-    Copy-Item -LiteralPath $TargetExe -Destination $BackupExe -Force
-    Write-UpdateLog "Backed up old binary to $BackupExe"
-  }
+  $backupReady = $true
+  $canLaunch = $false
+  Write-UpdateLog "Backed up old binary to $BackupExe"
 
   $replaced = $false
   for ($attempt = 1; $attempt -le 10; $attempt++) {
     try {
-      Copy-Item -LiteralPath $StagedExe -Destination $TargetExe -Force
+      [IO.File]::Copy($StagedExe, $TargetExe, $true)
       $replaced = $true
       break
     } catch {
@@ -573,33 +640,59 @@ try {
     throw "Failed to replace $TargetExe after multiple attempts"
   }
 
-  $newHash = (Get-FileHash -LiteralPath $TargetExe -Algorithm SHA256).Hash.ToLowerInvariant()
+  $newHash = (Get-UpdateSHA256 $TargetExe)
   if ($newHash -ne $ExpectedHash.ToLowerInvariant()) {
     throw "Post-copy SHA-256 verification failed: $newHash != $ExpectedHash"
   }
 
   Write-UpdateLog "Update applied and verified. Relaunching $TargetExe..."
-  Start-Process -FilePath $TargetExe -WorkingDirectory (Split-Path -Parent $TargetExe)
-  Start-Sleep -Seconds 2
+  $ready = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, "Local\OverwatchDual-UpdateReady-$updateID")
+  $env:OW_DUAL_UPDATE_ID = $updateID
+  try {
+    $child = Start-Process -FilePath $TargetExe -WorkingDirectory (Split-Path -Parent $TargetExe) -PassThru
+  } finally {
+    Remove-Item Env:\OW_DUAL_UPDATE_ID -ErrorAction SilentlyContinue
+  }
+  $deadline = [DateTime]::UtcNow.AddSeconds(60)
+  while (-not $ready.WaitOne(250)) {
+    if ($child.HasExited) { throw "Updated app exited before initialization" }
+    if ([DateTime]::UtcNow -ge $deadline) { throw "Timed out waiting for updated app startup" }
+  }
+  if ($child.WaitForExit(2000)) { throw "Updated app exited immediately after initialization" }
+  Write-UpdateLog "Updated app confirmed successful initialization."
   Remove-Item -LiteralPath $StagedExe -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $BackupExe -Force -ErrorAction SilentlyContinue
 } catch {
   Write-UpdateLog "Update failed: $($_.Exception.Message). Rolling back..."
-  if (Test-Path -LiteralPath $BackupExe) {
+  if ($backupReady) {
     try {
-      Copy-Item -LiteralPath $BackupExe -Destination $TargetExe -Force
+      if ($null -ne $child -and -not $child.HasExited) {
+        [void]$child.CloseMainWindow()
+        if (-not $child.WaitForExit(5000)) {
+          $child.Kill()
+          if (-not $child.WaitForExit(5000)) { throw "Updated app did not exit" }
+        }
+      }
+      [IO.File]::Copy($BackupExe, $TargetExe, $true)
+      if ((Get-UpdateSHA256 $TargetExe) -ne $originalHash) {
+        throw "Restored file verification failed"
+      }
+      $canLaunch = $true
       Write-UpdateLog "Rollback succeeded."
     } catch {
-      Write-UpdateLog "Rollback failed: $($_.Exception.Message)"
+      Write-UpdateLog "Rollback failed: $($_.Exception.Message). Backup retained: $BackupExe"
     }
   }
-  if (Test-Path -LiteralPath $TargetExe) {
+  if ($canLaunch) {
     Start-Process -FilePath $TargetExe -WorkingDirectory (Split-Path -Parent $TargetExe) -ErrorAction SilentlyContinue
   }
 } finally {
+  if ($null -ne $ready) { $ready.Dispose() }
+  if ($null -ne $child) { $child.Dispose() }
+  if ($null -ne $replaceLock) { $replaceLock.Dispose() }
   Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 }
-`, pid, esc(targetExe), esc(stagedExe), esc(expectedSHA256), esc(logPath))
+`, pid, esc(targetExe), esc(stagedExe), esc(expectedSHA256), esc(logPath), esc(updateMutexName(targetExe)))
 }
 
 // LaunchReplaceScript writes and spawns the detached PowerShell update script.
@@ -617,7 +710,7 @@ func LaunchReplaceScript(targetExe, stagedExe, expectedSHA256 string) error {
 	}
 
 	updateDir := filepath.Dir(stagedExe)
-	scriptPath := filepath.Join(updateDir, fmt.Sprintf("apply-update-%d.ps1", time.Now().Unix()))
+	scriptPath := filepath.Join(updateDir, fmt.Sprintf("apply-update-%d.ps1", time.Now().UnixNano()))
 	logPath := filepath.Join(updateDir, "update.log")
 	script := BuildReplaceScript(os.Getpid(), targetExe, stagedExe, expectedSHA256, logPath)
 	// Write UTF-8 with BOM so Windows PowerShell 5.1 parses Unicode paths safely.
@@ -626,7 +719,12 @@ func LaunchReplaceScript(targetExe, stagedExe, expectedSHA256 string) error {
 		return fmt.Errorf("写入更新脚本失败：%w", err)
 	}
 
-	cmd := exec.Command("powershell.exe",
+	sysDir, err := windows.GetSystemDirectory()
+	if err != nil {
+		return fmt.Errorf("无法查找系统 PowerShell：%w", err)
+	}
+	psExe := filepath.Join(sysDir, `WindowsPowerShell\v1.0\powershell.exe`)
+	cmd := exec.Command(psExe,
 		"-NoProfile",
 		"-NonInteractive",
 		"-ExecutionPolicy", "Bypass",

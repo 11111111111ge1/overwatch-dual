@@ -1,6 +1,8 @@
 package refs
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -46,18 +48,21 @@ type UninstallPreview struct {
 	ConfigDirExists  bool     `json:"configDirExists"`
 	SnapshotRoot     string   `json:"snapshotRoot"`
 	SnapshotCount    int      `json:"snapshotCount"`
+	SnapshotPlan     string   `json:"snapshotPlan"`
+	SnapshotWarning  string   `json:"snapshotWarning"`
 	RunningProcesses []string `json:"runningProcesses"`
 	ExecutablePath   string   `json:"executablePath"`
 }
 
 // UninstallOptions controls which components are removed during uninstall.
 type UninstallOptions struct {
-	RemoveShortcuts bool `json:"removeShortcuts"`
-	RemoveAutoMount bool `json:"removeAutoMount"`
-	DismountVHDX    bool `json:"dismountVHDX"`
-	DeleteVHDX      bool `json:"deleteVHDX"`
-	RemoveSnapshots bool `json:"removeSnapshots"`
-	RemoveConfig    bool `json:"removeConfig"`
+	RemoveShortcuts bool   `json:"removeShortcuts"`
+	RemoveAutoMount bool   `json:"removeAutoMount"`
+	DismountVHDX    bool   `json:"dismountVHDX"`
+	DeleteVHDX      bool   `json:"deleteVHDX"`
+	RemoveSnapshots bool   `json:"removeSnapshots"`
+	SnapshotPlan    string `json:"snapshotPlan"`
+	RemoveConfig    bool   `json:"removeConfig"`
 }
 
 // UninstallResult summarizes what was removed, skipped, or failed.
@@ -185,35 +190,20 @@ func GetInstallWizardState(cfg config.Config) InstallWizardState {
 	st.PendingGlobal = pending.PendingGlobal
 
 	if mode == config.StorageModeDiff {
-		st.VHDXReady = pre.DiffVHDX.BaseExists &&
-			pre.MountReady &&
-			strings.EqualFold(pre.MountFileSystem, "NTFS") &&
-			pre.MountLabel == cfg.VolumeLabel
+		vol, err := AssertDiffVolume(cfg)
+		st.VHDXReady = pre.DiffVHDX.BaseExists && err == nil
 		if st.VHDXReady {
 			st.ActiveFolder = ReadBuildInfo(activeDirFn(cfg))
+			st.DualMigrated = ActiveGameMode(cfg, vol) != "Unknown"
 		}
-		st.DualMigrated = IsDiffMigrated(cfg)
 	} else {
-		st.VHDXReady = pre.VHDXExists &&
-			pre.MountReady &&
-			strings.EqualFold(pre.MountFileSystem, "ReFS") &&
-			pre.MountLabel == cfg.VolumeLabel
-
+		_, err := AssertReFSVolume(cfg)
+		st.VHDXReady = pre.VHDXExists && err == nil
 		if st.VHDXReady {
 			st.ActiveFolder = ReadBuildInfo(activeDirFn(cfg))
 			st.CNFolder = ReadBuildInfo(cnDirFn(cfg))
 			st.GlobalFolder = ReadBuildInfo(globalDirFn(cfg))
-			count := 0
-			if st.ActiveFolder.Exists && st.ActiveFolder.Error == "" {
-				count++
-			}
-			if st.CNFolder.Exists && st.CNFolder.Error == "" {
-				count++
-			}
-			if st.GlobalFolder.Exists && st.GlobalFolder.Error == "" {
-				count++
-			}
-			st.DualMigrated = count >= 2
+			st.DualMigrated = refsLayout(cfg) != "Unknown"
 		}
 	}
 
@@ -278,6 +268,11 @@ func existingManagedVHDXPaths(cfg config.Config) []string {
 
 // DismountVHDX safely removes the NTFS folder access path and dismounts all managed VHDX files (ReFS or Differencing) via UAC RunAs.
 func DismountVHDX(cfg config.Config, logFn func(string)) error {
+	unlock, err := lockDeployment(cfg)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return dismountVHDXInternal(cfg, false, logFn)
 }
 
@@ -290,6 +285,24 @@ func dismountVHDXInternal(cfg config.Config, alsoRemoveAutoMount bool, logFn fun
 		return err
 	}
 	mountDir := cfg.EffectiveMountDir()
+	// Do not act on a different currently mounted volume, even if its label
+	// happens to match. A mounted base during interrupted migration may
+	// still need detaching, so inspect exact image ownership here.
+	if vol := getVolumeInfoFn(cfg.MountRoot()); vol.Ready {
+		img, err := mountedImagesFn(cfg, vol)
+		own := false
+		if err == nil {
+			for _, path := range vhdxFiles {
+				if sameImage(img.leaf, path) {
+					own = true
+					break
+				}
+			}
+		}
+		if !own || vol.VolumeLabel != cfg.VolumeLabel {
+			return fmt.Errorf("挂载点上的卷不属于当前受管磁盘，已停止卸载")
+		}
+	}
 
 	var quotedPaths []string
 	for _, p := range vhdxFiles {
@@ -316,17 +329,11 @@ $normMount=$mountDir.TrimEnd('\')
 %sforeach($vhd in $vhds){
   Detach-OverwatchVHDX -VhdPath $vhd -MountDir $normMount -ExpectedLabel $label -DiskPartScript $dpFile
 }
-if(Test-Path -LiteralPath $normMount -PathType Container){
-  $item=Get-Item -LiteralPath $normMount -Force
-  if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){
-    & (Join-Path $env:WINDIR 'System32\mountvol.exe') $normMount /D 2>$null | Out-Null
-  }
-}
 exit 0
 `, psMountHelpers, strings.Join(quotedPaths, ","), escapePS(mountDir), escapePS(cfg.VolumeLabel), escapePS(dpFile), removeTaskBlock)
 
 	tmpScript := filepath.Join(os.TempDir(), fmt.Sprintf("ow-dismount-%d.ps1", time.Now().UnixNano()))
-	if err := os.WriteFile(tmpScript, []byte(script), 0o600); err != nil {
+	if err := writePSScript(tmpScript, script); err != nil {
 		return err
 	}
 	defer os.Remove(tmpScript)
@@ -348,6 +355,74 @@ exit 0
 		return fmt.Errorf("VHDX 文件夹似乎仍处于挂载状态（%s），请关闭占用窗口后重试", mountDir)
 	}
 	logFn("已安全卸载 VHDX 文件夹：" + mountDir)
+	return nil
+}
+
+// Keep preview and execution on the same allow-list, including legacy snapshots.
+func planSnapshotRemoval(cfg config.Config) ([]battlenet.SnapshotSummary, string, error) {
+	root := filepath.Clean(cfg.EffectiveSnapshotRoot())
+	if !filepath.IsAbs(root) || filepath.Dir(root) == root {
+		return nil, "", fmt.Errorf("快照目录必须为独立的绝对路径，不能是磁盘根目录")
+	}
+	for _, other := range []string{cfg.CNSource, cfg.GlobalSource, cfg.RuntimeDir, cfg.EffectiveMountDir()} {
+		if strings.TrimSpace(other) == "" {
+			continue
+		}
+		p := filepath.Clean(other)
+		if strings.EqualFold(root, p) || strings.HasPrefix(strings.ToLower(p), strings.ToLower(root)+"\\") ||
+			strings.HasPrefix(strings.ToLower(root), strings.ToLower(p)+"\\") {
+			return nil, "", fmt.Errorf("快照目录与运行目录、挂载点或游戏目录冲突，已停止清理")
+		}
+	}
+	// Reject reparse-point ancestors as well: a seemingly independent
+	// custom root can otherwise alias an unrelated game directory.
+	for p := root; filepath.Dir(p) != p; p = filepath.Dir(p) {
+		if rp, err := IsReparsePoint(p); rp || (err != nil && !os.IsNotExist(err)) {
+			return nil, "", fmt.Errorf("快照目录无法核实或包含重解析点，已停止清理")
+		}
+	}
+	if _, err := os.ReadDir(root); err != nil && !os.IsNotExist(err) {
+		return nil, "", err
+	}
+	snaps := battlenet.ListSnapshots(root)
+	raw, err := json.Marshal(snaps)
+	if err != nil {
+		return nil, "", err
+	}
+	return snaps, fmt.Sprintf("%x", sha256.Sum256(append([]byte(root+"\x00"), raw...))), nil
+}
+
+// Children must be gone before removing the base, even if directory enumeration
+// skipped an inaccessible child. Restore read-only attributes after a failed delete.
+func removeDiskFile(cfg config.Config, path string) error {
+	if strings.EqualFold(path, cfg.BaseVHDXPath()) {
+		for _, child := range []string{cfg.CNVHDXPath(), cfg.GlobalVHDXPath()} {
+			if _, err := os.Lstat(child); !os.IsNotExist(err) {
+				return fmt.Errorf("子盘仍存在或无法确认已移除，保留只读父盘")
+			}
+		}
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if rp, e := IsReparsePoint(path); e != nil || rp || !info.Mode().IsRegular() {
+		return fmt.Errorf("无法确认受管磁盘文件")
+	}
+	readonly := info.Mode().Perm()&0200 == 0
+	if readonly {
+		if err := os.Chmod(path, 0666); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		if readonly {
+			if restoreErr := os.Chmod(path, info.Mode().Perm()); restoreErr != nil {
+				return fmt.Errorf("%w，且无法恢复只读属性：%v", err, restoreErr)
+			}
+		}
+		return err
+	}
 	return nil
 }
 
@@ -391,8 +466,13 @@ func GetUninstallPreview(cfg config.Config) UninstallPreview {
 	if fi, err := os.Stat(p.ConfigDir); err == nil && fi.IsDir() {
 		p.ConfigDirExists = true
 	}
-	snaps := battlenet.ListSnapshots(p.SnapshotRoot)
-	p.SnapshotCount = len(snaps)
+	snaps, plan, err := planSnapshotRemoval(cfg)
+	if err != nil {
+		p.SnapshotWarning = err.Error()
+	} else {
+		p.SnapshotCount = len(snaps)
+		p.SnapshotPlan = plan
+	}
 
 	procs, _ := listMatchingProcessesFn([]string{"Overwatch.exe", "Battle.net.exe", "Battle.net Launcher.exe", "Agent.exe"})
 	seen := map[string]bool{}
@@ -421,6 +501,27 @@ func RunUninstall(cfg config.Config, opts UninstallOptions, logFn func(string)) 
 	if !opts.RemoveShortcuts && !opts.RemoveAutoMount && !opts.DismountVHDX && !opts.DeleteVHDX && !opts.RemoveSnapshots && !opts.RemoveConfig {
 		res.Message = "未选择任何卸载项"
 		return res, fmt.Errorf("请至少勾选一项要清理或卸载的内容")
+	}
+
+	unlock, err := lockDeployment(cfg)
+	if err != nil {
+		res.Message = err.Error()
+		res.Errors = append(res.Errors, res.Message)
+		return res, err
+	}
+	defer unlock()
+	var snaps []battlenet.SnapshotSummary
+	if opts.RemoveSnapshots {
+		var plan string
+		snaps, plan, err = planSnapshotRemoval(cfg)
+		if err == nil && (opts.SnapshotPlan == "" || opts.SnapshotPlan != plan) {
+			err = fmt.Errorf("快照清单已更改，请刷新预览并重新确认")
+		}
+		if err != nil {
+			res.Message = err.Error()
+			res.Errors = append(res.Errors, res.Message)
+			return res, err
+		}
 	}
 
 	// 1. Desktop shortcuts
@@ -492,17 +593,15 @@ func RunUninstall(cfg config.Config, opts UninstallOptions, logFn func(string)) 
 		} else {
 			allRemoved := true
 			for _, vhdxPath := range vhdxFiles {
-				// Clear Read-Only attribute (e.g. Overwatch-Base.vhdx) before os.Remove on Windows
-				_ = os.Chmod(vhdxPath, 0o666)
-				if err := os.Remove(vhdxPath); err != nil {
+				if err := removeDiskFile(cfg, vhdxPath); err != nil {
 					allRemoved = false
-					msg := fmt.Sprintf("删除 VHDX 文件失败 (%s): %v", vhdxPath, err)
+					msg := fmt.Sprintf("删除 VHDX 文件失败 (%s): %v。已停止删除后续磁盘并保留配置。", vhdxPath, err)
 					res.Errors = append(res.Errors, msg)
 					logFn(msg)
-				} else {
-					res.RemovedItems = append(res.RemovedItems, "已删除 VHDX："+vhdxPath)
-					logFn("已删除 VHDX 文件：" + vhdxPath)
+					break
 				}
+				res.RemovedItems = append(res.RemovedItems, "已删除 VHDX："+vhdxPath)
+				logFn("已删除 VHDX 文件：" + vhdxPath)
 			}
 			if allRemoved {
 				for _, aux := range []string{
@@ -528,19 +627,29 @@ func RunUninstall(cfg config.Config, opts UninstallOptions, logFn func(string)) 
 		}
 	}
 
-	// 4. Remove local UnifiedAuth snapshots
+	// Never discard recovery information after a partial disk operation.
+	if needDismount && len(res.Errors) > 0 {
+		res.Message = "卸载未完成，已保留快照、配置与账号本，请排查失败项后重试。"
+		return res, fmt.Errorf("%s", res.Message)
+	}
+
 	if opts.RemoveSnapshots {
-		snapRoot := cfg.EffectiveSnapshotRoot()
-		if _, err := os.Stat(snapRoot); err != nil {
-			res.SkippedItems = append(res.SkippedItems, "本地快照目录（不存在）")
-		} else {
-			if err := os.RemoveAll(snapRoot); err != nil {
-				msg := fmt.Sprintf("删除本地快照目录失败 (%s): %v", snapRoot, err)
-				res.Errors = append(res.Errors, msg)
-				logFn(msg)
-			} else {
-				res.RemovedItems = append(res.RemovedItems, "已删除本地快照目录："+snapRoot)
-				logFn("已清理本地 UnifiedAuth 快照目录：" + snapRoot)
+		root := cfg.EffectiveSnapshotRoot()
+		if len(snaps) == 0 {
+			res.SkippedItems = append(res.SkippedItems, "未找到可安全清理的快照，已保留目录")
+		}
+		for _, snap := range snaps {
+			if err := battlenet.RemoveSnapshotAt(root, snap); err != nil {
+				res.Message = "清理快照失败，已保留配置：" + err.Error()
+				res.Errors = append(res.Errors, res.Message)
+				return res, err
+			}
+			res.RemovedItems = append(res.RemovedItems, "已删除登录态快照（"+snap.Region+"）")
+		}
+		// Remove only an empty directory. Never remove unknown children.
+		if len(snaps) > 0 {
+			if entries, e := os.ReadDir(root); e == nil && len(entries) == 0 {
+				_ = os.Remove(root)
 			}
 		}
 	}
@@ -552,6 +661,7 @@ func RunUninstall(cfg config.Config, opts UninstallOptions, logFn func(string)) 
 			config.DefaultConfigPath(),
 			battlenet.DefaultAccountBookPath(),
 			filepath.Join(cfgDir, "app.log"),
+			filepath.Join(cfgDir, "auto-mount.log"),
 		}
 		removedAny := false
 		for _, f := range targets {

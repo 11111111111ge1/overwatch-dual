@@ -2,6 +2,8 @@ package refs
 
 import (
 	"encoding/binary"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -99,11 +101,20 @@ func TestEnableAndDisableAutoMountTaskScripts(t *testing.T) {
 	cfg.RuntimeDir = filepath.Join(base, "runtime")
 	cfg.MountDir = filepath.Join(cfg.RuntimeDir, "Mount")
 	cfgPath := filepath.Join(base, "config.json")
-	_ = os.WriteFile(cfgPath, []byte(`{}`), 0o600)
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	exePath := filepath.Join(base, "OverwatchDualManager.exe")
 	_ = os.WriteFile(exePath, []byte("exe"), 0o600)
 	currentExePathFn = func() (string, error) { return exePath, nil }
+	if target, err := UpdateTargetExe(cfg); err != nil || target != exePath {
+		t.Fatalf("portable update target: %q, %v", target, err)
+	}
 
 	var capturedEnable string
 	runElevatedPowerShellFn = func(scriptPath string, args []string, hidden bool) (int, error) {
@@ -114,7 +125,16 @@ func TestEnableAndDisableAutoMountTaskScripts(t *testing.T) {
 	if err := EnableAutoMountTask(cfg, cfgPath, func(string) {}); err != nil {
 		t.Fatalf("EnableAutoMountTask failed: %v", err)
 	}
+	installed := filepath.Join(cfg.RuntimeDir, filepath.Base(exePath))
+	if b, err := os.ReadFile(installed); err != nil || string(b) != "exe" {
+		t.Fatalf("persistent executable missing: %v", err)
+	}
+	if target, err := UpdateTargetExe(cfg); err != nil || target != installed {
+		t.Fatalf("installed update target: %q, %v", target, err)
+	}
 	for _, want := range []string{
+		"$exePath = '" + escapePS(installed) + "'",
+		"$workDir = '" + escapePS(cfg.RuntimeDir) + "'",
 		"NT AUTHORITY\\SYSTEM",
 		"-AtStartup",
 		"Register-ScheduledTask",
@@ -124,6 +144,22 @@ func TestEnableAndDisableAutoMountTaskScripts(t *testing.T) {
 		if !strings.Contains(capturedEnable, want) {
 			t.Errorf("enable script missing %q:\n%s", want, capturedEnable)
 		}
+	}
+	runHiddenCommandFn = func(string, ...string) (string, int, error) {
+		return fmt.Sprintf(`<Task><Actions><Exec><Command>%s</Command><Arguments>--auto-mount --config "%s"</Arguments></Exec></Actions></Task>`, installed, cfgPath), 0, nil
+	}
+	if st := GetAutoMountStatus(cfgPath); !st.Enabled || st.NeedsUpdate || !st.ExeMatches {
+		t.Fatalf("reading status from original download should target the installed copy: %+v", st)
+	}
+	if err := os.WriteFile(installed, []byte("newer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	capturedEnable = ""
+	if err := EnableAutoMountTask(cfg, cfgPath, nil); err == nil || capturedEnable != "" {
+		t.Fatal("should not overwrite a different binary or register the download path")
+	}
+	if b, err := os.ReadFile(installed); err != nil || string(b) != "newer" {
+		t.Fatal("different installed binary was modified")
 	}
 
 	var capturedDisable string
@@ -142,6 +178,7 @@ func TestEnableAndDisableAutoMountTaskScripts(t *testing.T) {
 
 func TestMountScriptsIncludeDirtyLogFallbackAndDanglingCleanup(t *testing.T) {
 	restoreRefsHooks(t)
+	waitUntilIdleFn = func(bool, time.Duration, func(string)) error { return nil }
 
 	t.Run("ReFS MountVHDX uses diskpart fallback and dangling mount cleanup", func(t *testing.T) {
 		base := t.TempDir()
@@ -187,9 +224,9 @@ func TestMountScriptsIncludeDirtyLogFallbackAndDanglingCleanup(t *testing.T) {
 		cfg.RuntimeDir = filepath.Join(base, "diff-rt")
 		cfg.MountDir = filepath.Join(cfg.RuntimeDir, "Mount")
 		_ = os.MkdirAll(cfg.RuntimeDir, 0o755)
-		_ = os.WriteFile(cfg.BaseVHDXPath(), []byte("base"), 0o600)
-		_ = os.WriteFile(cfg.CNVHDXPath(), []byte("cn"), 0o600)
-		_ = os.WriteFile(cfg.GlobalVHDXPath(), []byte("gl"), 0o600)
+		writeVHDXHeaderFixture(t, cfg.BaseVHDXPath())
+		writeVHDXHeaderFixture(t, cfg.CNVHDXPath())
+		writeVHDXHeaderFixture(t, cfg.GlobalVHDXPath())
 		_ = os.WriteFile(cfg.DiffStatePath(), []byte(`{}`), 0o600)
 
 		getHostVolumeInfoFn = func(path string) winapi.VolumeInfo {

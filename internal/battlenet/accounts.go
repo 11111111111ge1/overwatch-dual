@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"overwatch-dual-gui/internal/config"
 )
 
 // SupportedRegions lists all 5 Battle.net regions in display order.
@@ -20,6 +22,9 @@ type AccountEntry struct {
 }
 
 func DefaultAccountBookPath() string {
+	if override := strings.TrimSpace(os.Getenv("OVERWATCH_DUAL_CONFIG_DIR")); override != "" {
+		return filepath.Join(filepath.Clean(override), "accounts.json")
+	}
 	localAppData := os.Getenv("LOCALAPPDATA")
 	if localAppData == "" {
 		home, _ := os.UserHomeDir()
@@ -65,14 +70,28 @@ func GameVersionForRegion(regionCode string) string {
 	return "Global"
 }
 
-// LoadAccountBook loads accounts.json; if absent, imports from BattleNetSwitcher/accounts.json, config defaults, or Battle.net.config.
-func LoadAccountBook(bnetConfigPath, defaultCN, defaultGlobal, defaultGlobalRegion string) []AccountEntry {
-	p := DefaultAccountBookPath()
-	if raw, err := os.ReadFile(p); err == nil {
-		var list []AccountEntry
-		if err := json.Unmarshal(raw, &list); err == nil {
-			return dedupeAndSortAccounts(list)
+// ReadAccountBook never imports accounts or creates files.
+func ReadAccountBook() ([]AccountEntry, error) {
+	raw, err := os.ReadFile(DefaultAccountBookPath())
+	if err != nil {
+		return nil, err
+	}
+	var list []AccountEntry
+	if err := json.Unmarshal(raw, &list); err != nil || list == nil {
+		return nil, fmt.Errorf("账号本格式错误，已保留原文件")
+	}
+	for _, entry := range list {
+		if _, err := NormalizeRegion(entry.Region); err != nil || !validAccount(entry.Account) {
+			return nil, fmt.Errorf("账号本含无效条目，已保留原文件")
 		}
+	}
+	return dedupeAndSortAccounts(list), nil
+}
+
+// LoadAccountBook returns a read-only view, including suggested imports on first use.
+func LoadAccountBook(bnetConfigPath, defaultCN, defaultGlobal, defaultGlobalRegion string) []AccountEntry {
+	if list, err := ReadAccountBook(); !os.IsNotExist(err) {
+		return list
 	}
 
 	var seeded []AccountEntry
@@ -86,7 +105,7 @@ func LoadAccountBook(bnetConfigPath, defaultCN, defaultGlobal, defaultGlobalRegi
 			}
 			if err := json.Unmarshal(raw, &legacy); err == nil {
 				for _, e := range legacy {
-					if reg, err := NormalizeRegion(e.Region); err == nil && strings.TrimSpace(e.Email) != "" {
+					if reg, err := NormalizeRegion(e.Region); err == nil && validAccount(e.Email) {
 						seeded = append(seeded, AccountEntry{Account: strings.TrimSpace(e.Email), Region: reg})
 					}
 				}
@@ -94,10 +113,10 @@ func LoadAccountBook(bnetConfigPath, defaultCN, defaultGlobal, defaultGlobalRegi
 		}
 	}
 	// 2. Seed from configured CN / Global defaults
-	if strings.TrimSpace(defaultCN) != "" {
+	if validAccount(defaultCN) {
 		seeded = append(seeded, AccountEntry{Account: strings.TrimSpace(defaultCN), Region: "CN", Note: "国服默认"})
 	}
-	if strings.TrimSpace(defaultGlobal) != "" {
+	if validAccount(defaultGlobal) {
 		reg := "TW"
 		if r, err := NormalizeRegion(defaultGlobalRegion); err == nil {
 			reg = r
@@ -107,25 +126,33 @@ func LoadAccountBook(bnetConfigPath, defaultCN, defaultGlobal, defaultGlobalRegi
 	// 3. Fallback to Battle.net.config if still empty
 	if len(seeded) == 0 {
 		st := ReadConfigState(bnetConfigPath)
-		reg := "CN"
-		if r, err := NormalizeRegion(st.SelectedRegion); err == nil {
-			reg = r
-		}
-		for _, acc := range st.SavedAccounts {
-			seeded = append(seeded, AccountEntry{Account: acc, Region: reg})
+		// The saved list does not carry a per-account region. Only suggest
+		// the first selected account in the explicit region; do not assign
+		// the region of one account to every remembered account.
+		if st.RegionExplicit && st.CurrentAccount != "" {
+			seeded = append(seeded, AccountEntry{Account: st.CurrentAccount, Region: st.SelectedRegion})
 		}
 	}
 
-	seeded = dedupeAndSortAccounts(seeded)
-	if len(seeded) > 0 {
-		_ = SaveAccountBook(seeded)
-	}
-	return seeded
+	return dedupeAndSortAccounts(seeded)
+}
+
+func validAccount(account string) bool {
+	acc := strings.TrimSpace(account)
+	return acc != "" && len(acc) <= 128 && !strings.ContainsAny(acc, "\r\n\",\x00")
 }
 
 func SaveAccountBook(entries []AccountEntry) error {
+	for _, entry := range entries {
+		if _, err := NormalizeRegion(entry.Region); err != nil || !validAccount(entry.Account) {
+			return fmt.Errorf("账号本含无效条目，已保留原文件")
+		}
+	}
 	cleaned := dedupeAndSortAccounts(entries)
 	p := DefaultAccountBookPath()
+	if _, err := ReadAccountBook(); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
@@ -133,12 +160,12 @@ func SaveAccountBook(entries []AccountEntry) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(p, data, 0o600)
+	return config.WriteFileAtomic(p, data)
 }
 
 func AddAccountEntry(entries []AccountEntry, account, regionCode, note string) ([]AccountEntry, bool, error) {
 	acc := strings.TrimSpace(account)
-	if acc == "" || strings.ContainsAny(acc, "\r\n\",") || len(acc) > 128 {
+	if !validAccount(acc) {
 		return entries, false, fmt.Errorf("账号不能为空且不能包含逗号或换行")
 	}
 	reg, err := NormalizeRegion(regionCode)
@@ -149,15 +176,19 @@ func AddAccountEntry(entries []AccountEntry, account, regionCode, note string) (
 	for i := range entries {
 		if strings.EqualFold(entries[i].Account, acc) && strings.EqualFold(entries[i].Region, reg) {
 			if note != "" && entries[i].Note != note {
-				entries[i].Note = note
-				return dedupeAndSortAccounts(entries), true, SaveAccountBook(entries)
+				next := append([]AccountEntry(nil), entries...)
+				next[i].Note = note
+				return persistAccountChanges(entries, next)
+			}
+			if _, err := os.Stat(DefaultAccountBookPath()); os.IsNotExist(err) {
+				// A suggested import becomes persistent only on an explicit action.
+				return persistAccountChanges(entries, entries)
 			}
 			return entries, false, nil
 		}
 	}
-	entries = append(entries, AccountEntry{Account: acc, Region: reg, Note: note})
-	entries = dedupeAndSortAccounts(entries)
-	return entries, true, SaveAccountBook(entries)
+	next := append(append([]AccountEntry(nil), entries...), AccountEntry{Account: acc, Region: reg, Note: note})
+	return persistAccountChanges(entries, next)
 }
 
 func RemoveAccountEntry(entries []AccountEntry, account, regionCode string) ([]AccountEntry, bool, error) {
@@ -175,7 +206,7 @@ func RemoveAccountEntry(entries []AccountEntry, account, regionCode string) ([]A
 	if !removed {
 		return entries, false, nil
 	}
-	return dedupeAndSortAccounts(out), true, SaveAccountBook(out)
+	return persistAccountChanges(entries, out)
 }
 
 func UpdateAccountNote(entries []AccountEntry, account, regionCode, note string) ([]AccountEntry, bool, error) {
@@ -185,19 +216,21 @@ func UpdateAccountNote(entries []AccountEntry, account, regionCode, note string)
 		return entries, false, err
 	}
 	note = strings.TrimSpace(note)
-	found := false
 	for i := range entries {
 		if strings.EqualFold(entries[i].Account, acc) && strings.EqualFold(entries[i].Region, reg) {
-			entries[i].Note = note
-			found = true
-			break
+			next := append([]AccountEntry(nil), entries...)
+			next[i].Note = note
+			return persistAccountChanges(entries, next)
 		}
 	}
-	if !found {
-		return entries, false, fmt.Errorf("未找到账号：%s [%s]", acc, RegionLabel(reg))
+	return entries, false, fmt.Errorf("未找到对应账号 [%s]", RegionLabel(reg))
+}
+
+func persistAccountChanges(previous, next []AccountEntry) ([]AccountEntry, bool, error) {
+	if err := SaveAccountBook(next); err != nil {
+		return previous, false, err
 	}
-	cleaned := dedupeAndSortAccounts(entries)
-	return cleaned, true, SaveAccountBook(cleaned)
+	return dedupeAndSortAccounts(next), true, nil
 }
 
 func dedupeAndSortAccounts(list []AccountEntry) []AccountEntry {
@@ -206,7 +239,7 @@ func dedupeAndSortAccounts(list []AccountEntry) []AccountEntry {
 	for _, e := range list {
 		acc := strings.TrimSpace(e.Account)
 		reg, err := NormalizeRegion(e.Region)
-		if acc == "" || err != nil {
+		if !validAccount(acc) || err != nil {
 			continue
 		}
 		key := strings.ToLower(acc) + "::" + reg
