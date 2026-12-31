@@ -54,28 +54,37 @@ func TestInstallWizardStepProgression(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	cfg.RuntimeDir = runtimeDir
+	cfg.MountDir = filepath.Join(runtimeDir, "Mount")
 	cfg.Launcher = launcherPath
 	cfg.CNSource = cnSource
 	cfg.GlobalSource = glSource
 
 	devDriveSupported := false
-	driveReady := false
+	mountHostNTFS := false
+	mountReady := false
 	runHiddenCommandFn = func(exe string, args ...string) (string, int, error) {
 		if devDriveSupported {
 			return "10.0.22631.0|True", 0, nil
 		}
 		return "10.0.19045.0|False", 0, nil
 	}
-	getVolumeInfoFn = func(driveRoot string) winapi.VolumeInfo {
-		if driveRoot == cfg.DriveRoot() {
+	getVolumeInfoFn = func(mountPath string) winapi.VolumeInfo {
+		if mountPath == cfg.MountRoot() {
 			return winapi.VolumeInfo{
-				Ready:       driveReady,
-				DriveRoot:   driveRoot,
+				Ready:       mountReady,
+				MountPath:   mountPath,
 				FileSystem:  "ReFS",
 				VolumeLabel: cfg.VolumeLabel,
 			}
 		}
-		return winapi.VolumeInfo{Ready: true, DriveRoot: driveRoot, FileSystem: "NTFS", FreeBytes: 100 << 30}
+		return winapi.VolumeInfo{Ready: true, MountPath: mountPath, FileSystem: "NTFS", FreeBytes: 100 << 30}
+	}
+	getHostVolumeInfoFn = func(path string) winapi.VolumeInfo {
+		fs := "exFAT"
+		if mountHostNTFS {
+			fs = "NTFS"
+		}
+		return winapi.VolumeInfo{Ready: true, MountPath: `C:\`, FileSystem: fs, FreeBytes: 100 << 30}
 	}
 
 	// Step 1 incomplete (DevDrive not supported)
@@ -84,8 +93,15 @@ func TestInstallWizardStepProgression(t *testing.T) {
 		t.Fatalf("expected RecommendedStep=1 when DevDrive unsupported, got step=%d done=%v", st.RecommendedStep, st.StepsDone)
 	}
 
-	// Step 1 done -> Step 2 recommended (VHDX missing / unmounted)
+	// Step 1 still incomplete when mount host volume is not NTFS
 	devDriveSupported = true
+	st = GetInstallWizardState(cfg)
+	if st.RecommendedStep != 1 || st.StepsDone[0] || st.Preflight.MountHostIsNTFS {
+		t.Fatalf("expected RecommendedStep=1 when mount host is not NTFS, got step=%d done=%v", st.RecommendedStep, st.StepsDone)
+	}
+
+	// Step 1 done -> Step 2 recommended (VHDX missing / unmounted)
+	mountHostNTFS = true
 	st = GetInstallWizardState(cfg)
 	if st.RecommendedStep != 2 || !st.StepsDone[0] || st.StepsDone[1] {
 		t.Fatalf("expected RecommendedStep=2, got step=%d done=%v", st.RecommendedStep, st.StepsDone)
@@ -93,7 +109,7 @@ func TestInstallWizardStepProgression(t *testing.T) {
 
 	// Step 2 done -> Step 3 recommended (VHDX exists & mounted, not yet migrated)
 	_ = os.WriteFile(cfg.VHDXPath(), []byte("vhdx"), 0o600)
-	driveReady = true
+	mountReady = true
 	st = GetInstallWizardState(cfg)
 	if st.RecommendedStep != 3 || !st.StepsDone[1] || st.StepsDone[2] {
 		t.Fatalf("expected RecommendedStep=3, got step=%d done=%v", st.RecommendedStep, st.StepsDone)
@@ -144,9 +160,11 @@ func TestUninstallPreviewAndRunUninstall(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	cfg.RuntimeDir = runtimeDir
+	cfg.MountDir = filepath.Join(runtimeDir, "Mount")
 	cfg.SnapshotRoot = snapRoot
 	cfg.CNSource = cnSource
 	cfg.GlobalSource = glSource
+	_ = os.MkdirAll(cfg.MountDir, 0o755)
 
 	// Create managed and unmanaged desktop shortcuts
 	desktop := filepath.Join(userProfile, "Desktop")
@@ -177,11 +195,11 @@ func TestUninstallPreviewAndRunUninstall(t *testing.T) {
 	appLog := filepath.Join(filepath.Dir(config.DefaultConfigPath()), "app.log")
 	_ = os.WriteFile(appLog, []byte("log"), 0o600)
 
-	driveMounted := true
-	getVolumeInfoFn = func(driveRoot string) winapi.VolumeInfo {
+	mounted := true
+	getVolumeInfoFn = func(mountPath string) winapi.VolumeInfo {
 		return winapi.VolumeInfo{
-			Ready:       driveMounted,
-			DriveRoot:   driveRoot,
+			Ready:       mounted,
+			MountPath:   mountPath,
 			FileSystem:  "ReFS",
 			VolumeLabel: cfg.VolumeLabel,
 		}
@@ -202,7 +220,7 @@ func TestUninstallPreviewAndRunUninstall(t *testing.T) {
 	if len(prev.Shortcuts) != 2 {
 		t.Fatalf("expected 2 managed shortcuts, got %+v", prev.Shortcuts)
 	}
-	if !prev.VHDXExists || prev.VHDXSizeBytes != int64(len("fake-vhdx-data")) || !prev.DriveMounted {
+	if !prev.VHDXExists || prev.VHDXSizeBytes != int64(len("fake-vhdx-data")) || !prev.Mounted || prev.MountDir != cfg.MountDir {
 		t.Fatalf("unexpected VHDX preview: %+v", prev)
 	}
 	if !prev.ConfigDirExists || prev.SnapshotCount != 1 {
@@ -264,7 +282,7 @@ func TestUninstallPreviewAndRunUninstall(t *testing.T) {
 
 	// 5. Successful dismount + delete VHDX + remove config; original sources still untouched!
 	runElevatedPowerShellFn = func(scriptPath string, args []string, hidden bool) (int, error) {
-		driveMounted = false
+		mounted = false
 		return 0, nil
 	}
 	res, err = RunUninstall(cfg, UninstallOptions{DeleteVHDX: true, RemoveConfig: true}, func(string) {})
@@ -273,6 +291,9 @@ func TestUninstallPreviewAndRunUninstall(t *testing.T) {
 	}
 	if _, err := os.Stat(cfg.VHDXPath()); !os.IsNotExist(err) {
 		t.Errorf("VHDX should be deleted after successful dismount")
+	}
+	if _, err := os.Stat(cfg.MountDir); !os.IsNotExist(err) {
+		t.Errorf("empty mount folder should be removed after VHDX deletion")
 	}
 	if _, err := os.Stat(dpFile); !os.IsNotExist(err) {
 		t.Errorf("diskpart temp file should be deleted with VHDX")

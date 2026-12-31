@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run unit tests
+        run: go test -v -count=1 ./...
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Verify production build
+        run: |
+          $commit = git rev-parse --short HEAD
+          $date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $ldflags = "-H windowsgui -s -w -X overwatch-dual-gui/internal/updater.Version=ci-$commit -X overwatch-dual-gui/internal/updater.Commit=$commit -X overwatch-dual-gui/internal/updater.BuildDate=$date"
+          go build -tags production -ldflags $ldflags -o build\bin\OverwatchDualManager.exe .

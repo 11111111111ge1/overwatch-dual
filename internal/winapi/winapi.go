@@ -1,7 +1,9 @@
 package winapi
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -11,6 +13,41 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+// ErrUACCancelled is returned when the user dismisses or declines a Windows UAC elevation prompt.
+var ErrUACCancelled = errors.New("已取消管理员权限授权（UAC）")
+
+// IsElevated reports whether the current process is already running with an elevated administrator/SYSTEM token.
+func IsElevated() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}
+
+func classifyShellExecuteErr(callErr error) error {
+	if errors.Is(callErr, windows.ERROR_CANCELLED) {
+		return ErrUACCancelled
+	}
+	if errno, ok := callErr.(syscall.Errno); ok && errno == windows.ERROR_CANCELLED {
+		return ErrUACCancelled
+	}
+	return fmt.Errorf("UAC 提权请求被取消或启动失败: %v", callErr)
+}
+
+func readElevatedErrorLog(path string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	s := strings.TrimPrefix(string(raw), "\xef\xbb\xbf")
+	s = strings.TrimSpace(s)
+	if len(s) > 1200 {
+		s = s[:1200] + "…"
+	}
+	return s
+}
+
+func escapePSSingleQuote(s string) string {
+	return strings.ReplaceAll(s, "'", "''")
+}
 
 var (
 	modUser32               = windows.NewLazySystemDLL("user32.dll")
@@ -89,10 +126,11 @@ type ProcessInfo struct {
 	Name string `json:"name"`
 }
 
-// VolumeInfo describes a Windows drive volume.
+// VolumeInfo describes a Windows volume mounted at a drive root or NTFS folder mount point.
 type VolumeInfo struct {
 	Ready       bool   `json:"ready"`
-	DriveRoot   string `json:"driveRoot"`
+	MountPath   string `json:"mountPath"`
+	VolumeGUID  string `json:"volumeGuid"`
 	FileSystem  string `json:"fileSystem"`
 	VolumeLabel string `json:"volumeLabel"`
 	TotalBytes  uint64 `json:"totalBytes"`
@@ -153,21 +191,41 @@ func CloseProcessMainWindows(pids []uint32) int {
 	return closed
 }
 
-// GetVolumeInfo queries Windows volume label, filesystem, and free/total space without spawning shells.
-func GetVolumeInfo(driveRoot string) VolumeInfo {
-	if !strings.HasSuffix(driveRoot, `\`) {
-		driveRoot += `\`
+// GetVolumeInfo queries Windows volume label, filesystem, and free/total space for a drive root
+// or NTFS folder volume mount point without spawning shells.
+// For ordinary non-mount-point directories, Ready is returned as false.
+func GetVolumeInfo(mountPath string) VolumeInfo {
+	trimmed := strings.TrimSpace(mountPath)
+	if trimmed == "" {
+		return VolumeInfo{}
 	}
-	info := VolumeInfo{DriveRoot: driveRoot}
-	rootPtr, err := windows.UTF16PtrFromString(driveRoot)
+	cleanPath := filepath.Clean(trimmed)
+	rootWithSlash := cleanPath
+	if !strings.HasSuffix(rootWithSlash, `\`) {
+		rootWithSlash += `\`
+	}
+	info := VolumeInfo{MountPath: cleanPath}
+	rootPtr, err := windows.UTF16PtrFromString(rootWithSlash)
 	if err != nil {
 		return info
 	}
+
+	// GetVolumeNameForVolumeMountPointW succeeds ONLY for actual drive roots or NTFS volume mount points.
+	guidBuf := make([]uint16, 128)
+	if err := windows.GetVolumeNameForVolumeMountPoint(rootPtr, &guidBuf[0], uint32(len(guidBuf))); err != nil {
+		return info
+	}
+	volGUID := windows.UTF16ToString(guidBuf)
+	guidPtr, err := windows.UTF16PtrFromString(volGUID)
+	if err != nil {
+		return info
+	}
+
 	volName := make([]uint16, 256)
 	fsName := make([]uint16, 256)
 	var serial, maxComp, flags uint32
 	err = windows.GetVolumeInformation(
-		rootPtr,
+		guidPtr,
 		&volName[0], uint32(len(volName)),
 		&serial, &maxComp, &flags,
 		&fsName[0], uint32(len(fsName)),
@@ -176,15 +234,48 @@ func GetVolumeInfo(driveRoot string) VolumeInfo {
 		return info
 	}
 	info.Ready = true
+	info.VolumeGUID = volGUID
 	info.VolumeLabel = windows.UTF16ToString(volName)
 	info.FileSystem = windows.UTF16ToString(fsName)
 
 	var freeAvail, totalBytes, totalFree uint64
-	if err := windows.GetDiskFreeSpaceEx(rootPtr, &freeAvail, &totalBytes, &totalFree); err == nil {
+	if err := windows.GetDiskFreeSpaceEx(guidPtr, &freeAvail, &totalBytes, &totalFree); err == nil {
 		info.FreeBytes = freeAvail
 		info.TotalBytes = totalBytes
 	}
 	return info
+}
+
+// GetHostVolumeInfo resolves the underlying host volume that contains path (walking up to the nearest
+// existing ancestor if path does not exist yet).
+func GetHostVolumeInfo(path string) VolumeInfo {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return VolumeInfo{}
+	}
+	cur := filepath.Clean(trimmed)
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if curPtr, err := windows.UTF16PtrFromString(cur); err == nil {
+		buf := make([]uint16, windows.MAX_PATH+16)
+		if err := windows.GetVolumePathName(curPtr, &buf[0], uint32(len(buf))); err == nil {
+			if volPath := windows.UTF16ToString(buf); volPath != "" {
+				return GetVolumeInfo(volPath)
+			}
+		}
+	}
+	if vol := filepath.VolumeName(filepath.Clean(trimmed)); vol != "" {
+		return GetVolumeInfo(vol + `\`)
+	}
+	return VolumeInfo{}
 }
 
 // AcquireNamedMutex acquires a Windows named mutex immediately (non-blocking).
@@ -217,7 +308,9 @@ func ReleaseNamedMutex(h windows.Handle) {
 	}
 }
 
-// RunElevatedPowerShell runs a PowerShell script file with UAC RunAs and waits for exit code.
+// RunElevatedPowerShell runs a PowerShell script file with administrator privileges (direct when already
+// elevated, otherwise via UAC RunAs), capturing terminating error details into a temporary log file so
+// callers receive actionable diagnostics instead of a bare exit code.
 func RunElevatedPowerShell(scriptPath string, args []string, hidden bool) (int, error) {
 	sysDir, err := windows.GetSystemDirectory()
 	psExe := `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
@@ -227,8 +320,65 @@ func RunElevatedPowerShell(scriptPath string, args []string, hidden bool) (int, 
 			psExe = cand
 		}
 	}
+
+	absScript, err := filepath.Abs(scriptPath)
+	if err != nil {
+		absScript = scriptPath
+	}
+	baseDir := filepath.Dir(absScript)
+	stamp := time.Now().UnixNano()
+	errLogPath := filepath.Join(baseDir, fmt.Sprintf("ow-elev-err-%d.log", stamp))
+	wrapPath := filepath.Join(baseDir, fmt.Sprintf("ow-elev-wrap-%d.ps1", stamp))
+
+	wrapper := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
+$__errLog = '%s'
+$__target = '%s'
+try {
+  $global:LASTEXITCODE = 0
+  & $__target @args
+  $__ec = $LASTEXITCODE
+  if ($null -eq $__ec) { $__ec = 0 }
+  if ($__ec -ne 0 -and -not (Test-Path -LiteralPath $__errLog)) {
+    [IO.File]::WriteAllText($__errLog, "脚本返回非零退出码: $__ec", [Text.UTF8Encoding]::new($false))
+  }
+  exit $__ec
+} catch {
+  $__msg = $_.Exception.Message
+  if ([string]::IsNullOrWhiteSpace($__msg)) { $__msg = ($_ | Out-String).Trim() }
+  try { [IO.File]::WriteAllText($__errLog, $__msg, [Text.UTF8Encoding]::new($false)) } catch {}
+  exit 1
+}
+`, escapePSSingleQuote(errLogPath), escapePSSingleQuote(absScript))
+
+	runTarget := absScript
+	if writeErr := os.WriteFile(wrapPath, []byte(wrapper), 0o600); writeErr == nil {
+		runTarget = wrapPath
+		defer os.Remove(wrapPath)
+	}
+	defer os.Remove(errLogPath)
+
+	// Fast path: already elevated (e.g. SYSTEM Scheduled Task or elevated process) — no ShellExecute/UAC needed.
+	if IsElevated() {
+		cmdArgs := []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", runTarget}
+		cmdArgs = append(cmdArgs, args...)
+		out, code, runErr := RunHiddenCommand(psExe, cmdArgs...)
+		if code != 0 {
+			detail := readElevatedErrorLog(errLogPath)
+			if detail == "" {
+				detail = strings.TrimSpace(out)
+			}
+			if detail != "" {
+				return code, fmt.Errorf("提权脚本执行失败（退出码 %d）：%s", code, detail)
+			}
+			if runErr != nil {
+				return code, runErr
+			}
+		}
+		return code, nil
+	}
+
 	var parts []string
-	parts = append(parts, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `"`+scriptPath+`"`)
+	parts = append(parts, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `"`+runTarget+`"`)
 	for _, a := range args {
 		parts = append(parts, a)
 	}
@@ -237,7 +387,7 @@ func RunElevatedPowerShell(scriptPath string, args []string, hidden bool) (int, 
 	verbPtr, _ := windows.UTF16PtrFromString("runas")
 	filePtr, _ := windows.UTF16PtrFromString(psExe)
 	paramPtr, _ := windows.UTF16PtrFromString(params)
-	dirPtr, _ := windows.UTF16PtrFromString(filepath.Dir(scriptPath))
+	dirPtr, _ := windows.UTF16PtrFromString(baseDir)
 
 	show := int32(swShowNormal)
 	if hidden {
@@ -254,7 +404,7 @@ func RunElevatedPowerShell(scriptPath string, args []string, hidden bool) (int, 
 	}
 	r, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
 	if r == 0 {
-		return -1, fmt.Errorf("UAC 提权请求被取消或启动失败: %v", callErr)
+		return -1, classifyShellExecuteErr(callErr)
 	}
 	defer windows.CloseHandle(sei.hProcess)
 	_, _ = windows.WaitForSingleObject(sei.hProcess, windows.INFINITE)
@@ -262,7 +412,13 @@ func RunElevatedPowerShell(scriptPath string, args []string, hidden bool) (int, 
 	if err := windows.GetExitCodeProcess(sei.hProcess, &exitCode); err != nil {
 		return -1, err
 	}
-	return int(exitCode), nil
+	code := int(exitCode)
+	if code != 0 {
+		if detail := readElevatedErrorLog(errLogPath); detail != "" {
+			return code, fmt.Errorf("提权脚本执行失败（退出码 %d）：%s", code, detail)
+		}
+	}
+	return code, nil
 }
 
 // LaunchDetached starts an executable cleanly without showing a console window.
@@ -288,8 +444,13 @@ func RunHiddenCommand(exe string, args ...string) (string, int, error) {
 	return string(out), exitCode, nil
 }
 
-// RunElevatedCommand runs an arbitrary executable with UAC RunAs and waits for exit code.
+// RunElevatedCommand runs an arbitrary executable with administrator privileges (direct when already
+// elevated, otherwise via UAC RunAs) and waits for exit code.
 func RunElevatedCommand(exePath string, args []string, hidden bool) (int, error) {
+	if IsElevated() {
+		_, code, err := RunHiddenCommand(exePath, args...)
+		return code, err
+	}
 	params := strings.Join(args, " ")
 
 	verbPtr, _ := windows.UTF16PtrFromString("runas")
@@ -312,7 +473,7 @@ func RunElevatedCommand(exePath string, args []string, hidden bool) (int, error)
 	}
 	r, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
 	if r == 0 {
-		return -1, fmt.Errorf("UAC 提权请求被取消或启动失败: %v", callErr)
+		return -1, classifyShellExecuteErr(callErr)
 	}
 	defer windows.CloseHandle(sei.hProcess)
 	_, _ = windows.WaitForSingleObject(sei.hProcess, windows.INFINITE)

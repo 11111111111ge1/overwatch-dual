@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run unit tests & vet
+        run: |
+          go test -count=1 ./...
+          go vet ./...
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.10.1
+
+      - name: Build Windows binary and SHA256SUMS
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $commit = git rev-parse --short HEAD
+          $buildDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $ldflags = "-H windowsgui -s -w -X overwatch-dual-gui/internal/updater.Version=$tag -X overwatch-dual-gui/internal/updater.Commit=$commit -X overwatch-dual-gui/internal/updater.BuildDate=$buildDate"
+
+          wails build -clean -platform windows/amd64 -ldflags "$ldflags"
+
+          $exePath = "build/bin/OverwatchDualManager.exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Expected build artifact not found: $exePath"
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Path $exePath -Destination "dist/OverwatchDualManager.exe" -Force
+
+          $hash = (Get-FileHash -Path "dist/OverwatchDualManager.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  OverwatchDualManager.exe" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
+          Write-Host "Built OverwatchDualManager.exe ($tag, $commit) SHA256=$hash"
+          echo "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          files: |
+            dist/OverwatchDualManager.exe
+            dist/SHA256SUMS.txt

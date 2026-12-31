@@ -33,10 +33,10 @@ func TestCheckSeasonDedup(t *testing.T) {
 
 	cfg := config.DefaultConfig()
 	mockReFS := func(ready bool) {
-		getVolumeInfoFn = func(driveRoot string) winapi.VolumeInfo {
+		getVolumeInfoFn = func(mountPath string) winapi.VolumeInfo {
 			return winapi.VolumeInfo{
 				Ready:       ready,
-				DriveRoot:   driveRoot,
+				MountPath:   mountPath,
 				FileSystem:  "ReFS",
 				VolumeLabel: cfg.VolumeLabel,
 			}

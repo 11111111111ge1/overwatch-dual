@@ -13,6 +13,7 @@ func isolateConfigEnv(t *testing.T) (localAppData, appData, userProfile string) 
 	localAppData = filepath.Join(base, "LocalAppData")
 	appData = filepath.Join(base, "AppData")
 	userProfile = filepath.Join(base, "UserProfile")
+	t.Setenv("OVERWATCH_DUAL_CONFIG_DIR", "")
 	t.Setenv("LOCALAPPDATA", localAppData)
 	t.Setenv("APPDATA", appData)
 	t.Setenv("USERPROFILE", userProfile)
@@ -26,17 +27,36 @@ func TestDefaultConfigAndPaths(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("DefaultConfig().Validate() unexpected error: %v", err)
 	}
-	if cfg.DriveLetter != "R" || cfg.CapacityGiB != 200 || cfg.CNBranch != "cn" || cfg.GlobalBranch != "kr" {
+	wantMount := filepath.Join(cfg.RuntimeDir, "Mount")
+	if cfg.MountDir != wantMount || cfg.CapacityGiB != 200 || cfg.CNBranch != "cn" || cfg.GlobalBranch != "kr" {
 		t.Fatalf("unexpected default fields: %+v", cfg)
 	}
-	if cfg.DriveRoot() != `R:\` {
-		t.Errorf("DriveRoot() = %q, want %q", cfg.DriveRoot(), `R:\`)
+	if cfg.EffectiveMountDir() != wantMount {
+		t.Errorf("EffectiveMountDir() = %q, want %q", cfg.EffectiveMountDir(), wantMount)
 	}
-	if cfg.ActiveDir() != `R:\Overwatch` || cfg.CNDir() != `R:\Overwatch-CN` || cfg.GlobalDir() != `R:\Overwatch-Global` {
+	if cfg.MountRoot() != wantMount+`\` {
+		t.Errorf("MountRoot() = %q, want %q", cfg.MountRoot(), wantMount+`\`)
+	}
+	if cfg.ActiveDir() != filepath.Join(wantMount, "Overwatch") ||
+		cfg.CNDir() != filepath.Join(wantMount, "Overwatch-CN") ||
+		cfg.GlobalDir() != filepath.Join(wantMount, "Overwatch-Global") {
 		t.Errorf("unexpected ReFS dirs: active=%q cn=%q global=%q", cfg.ActiveDir(), cfg.CNDir(), cfg.GlobalDir())
 	}
 	if cfg.VHDXPath() != filepath.Join(cfg.RuntimeDir, "Overwatch-ReFS.vhdx") {
 		t.Errorf("unexpected VHDXPath: %q", cfg.VHDXPath())
+	}
+	if cfg.StorageMode != StorageModeAuto || cfg.EffectiveStorageModePref() != StorageModeAuto {
+		t.Errorf("unexpected default StorageMode: %q", cfg.StorageMode)
+	}
+	if cfg.BaseVHDXPath() != filepath.Join(cfg.RuntimeDir, "Overwatch-Base.vhdx") ||
+		cfg.CNVHDXPath() != filepath.Join(cfg.RuntimeDir, "Overwatch-CN.vhdx") ||
+		cfg.GlobalVHDXPath() != filepath.Join(cfg.RuntimeDir, "Overwatch-Global.vhdx") ||
+		cfg.DiffStatePath() != filepath.Join(cfg.RuntimeDir, "diff-state.json") {
+		t.Errorf("unexpected diff VHDX paths: base=%q cn=%q gl=%q state=%q",
+			cfg.BaseVHDXPath(), cfg.CNVHDXPath(), cfg.GlobalVHDXPath(), cfg.DiffStatePath())
+	}
+	if mk := cfg.MutexKey(); len(mk) != 12 || strings.ContainsAny(mk, `\/: `) {
+		t.Errorf("unexpected MutexKey: %q", mk)
 	}
 
 	wantCfgPath := filepath.Join(localAppData, "OverwatchDualRefs", "config.json")
@@ -51,6 +71,17 @@ func TestDefaultConfigAndPaths(t *testing.T) {
 	if got := cfg.EffectiveBattleNetConfigPath(); got != wantBnet {
 		t.Errorf("EffectiveBattleNetConfigPath() = %q, want %q", got, wantBnet)
 	}
+
+	// Custom config dir override
+	customDir := filepath.Join(t.TempDir(), "IsolatedDevCfg")
+	t.Setenv("OVERWATCH_DUAL_CONFIG_DIR", customDir)
+	if got := DefaultConfigPath(); got != filepath.Join(customDir, "config.json") {
+		t.Errorf("override DefaultConfigPath() = %q, want %q", got, filepath.Join(customDir, "config.json"))
+	}
+	if got := DefaultSnapshotRoot(); got != filepath.Join(customDir, "Snapshots") {
+		t.Errorf("override DefaultSnapshotRoot() = %q, want %q", got, filepath.Join(customDir, "Snapshots"))
+	}
+	t.Setenv("OVERWATCH_DUAL_CONFIG_DIR", "")
 
 	cfg.SnapshotRoot = `D:\CustomSnaps`
 	cfg.BattleNetConfigPath = `D:\Custom\Battle.net.config`
@@ -69,9 +100,17 @@ func TestConfigValidate(t *testing.T) {
 		name   string
 		mutate func(*Config)
 	}{
-		{"drive C forbidden", func(c *Config) { c.DriveLetter = "C" }},
-		{"drive lowercase", func(c *Config) { c.DriveLetter = "r" }},
+		{"mountDir drive root C forbidden", func(c *Config) { c.MountDir = `C:\` }},
+		{"mountDir drive root R forbidden", func(c *Config) { c.MountDir = `R:\` }},
+		{"mountDir relative forbidden", func(c *Config) { c.MountDir = `Mount\Overwatch` }},
+		{"mountDir equals runtimeDir", func(c *Config) { c.MountDir = c.RuntimeDir }},
+		{"runtimeDir inside mountDir", func(c *Config) {
+			c.MountDir = `D:\OW-Mount`
+			c.RuntimeDir = `D:\OW-Mount\Runtime`
+		}},
+		{"mountDir illegal quote", func(c *Config) { c.MountDir = `D:\OW'Mount` }},
 		{"volume label spaces", func(c *Config) { c.VolumeLabel = "Bad Label" }},
+		{"invalid storageMode", func(c *Config) { c.StorageMode = "fat32" }},
 		{"capacity too small", func(c *Config) { c.CapacityGiB = 50 }},
 		{"capacity too large", func(c *Config) { c.CapacityGiB = 4096 }},
 		{"same branches", func(c *Config) { c.GlobalBranch = c.CNBranch }},
@@ -92,6 +131,15 @@ func TestConfigValidate(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("custom independent mountDir is valid", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.RuntimeDir = `D:\OW-Runtime`
+		cfg.MountDir = `D:\Games\Overwatch-ReFS`
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected valid config, got: %v", err)
+		}
+	})
 }
 
 func TestTryImportPSD1(t *testing.T) {
@@ -105,7 +153,8 @@ func TestTryImportPSD1(t *testing.T) {
 	psd1Path := filepath.Join(dir, "settings.psd1")
 	content := `@{
   # Comment line
-  DriveLetter = 's'
+  StorageMode = 'diff'
+  MountDir = 'D:\Games\OW-Mount\'
   VolumeLabel = 'OW-Custom'
   CapacityGiB = 250
   CNSource = 'D:\Games\OW-CN'
@@ -136,8 +185,8 @@ func TestTryImportPSD1(t *testing.T) {
 	if cfg.RuntimeDir != dir {
 		t.Errorf("RuntimeDir = %q, want %q", cfg.RuntimeDir, dir)
 	}
-	if cfg.DriveLetter != "S" || cfg.VolumeLabel != "OW-Custom" || cfg.CapacityGiB != 250 {
-		t.Errorf("unexpected drive/volume/capacity: %+v", cfg)
+	if cfg.MountDir != `D:\Games\OW-Mount` || cfg.VolumeLabel != "OW-Custom" || cfg.CapacityGiB != 250 || cfg.StorageMode != StorageModeDiff {
+		t.Errorf("unexpected mountDir/volume/capacity/storageMode: %+v", cfg)
 	}
 	if cfg.CNSource != `D:\Games\OW-CN` || cfg.GlobalSource != `D:\Games\OW-Global` {
 		t.Errorf("unexpected sources: %+v", cfg)
@@ -161,11 +210,12 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	isolateConfigEnv(t)
 
 	cfg := DefaultConfig()
-	cfg.DriveLetter = "t" // Save should normalize to uppercase "T"
+	cfg.MountDir = `D:\Games\OW-ReFS-Folder\` // Save should clean trailing slash
 	cfg.CapacityGiB = 300
 	cfg.CNAccount = "cn_test@example.com"
 	cfg.GlobalAccount = "gl_test@example.com"
 	cfg.EnableAccountSwitch = true
+	cfg.StreamerMode = true
 	cfg.LastDedupSeason = "2.26"
 	cfg.LastDedupBytes = 123456789
 
@@ -180,11 +230,28 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 	if path != DefaultConfigPath() {
 		t.Errorf("Load() path = %q, want %q", path, DefaultConfigPath())
 	}
-	if loaded.DriveLetter != "T" || loaded.CapacityGiB != 300 || loaded.CNAccount != "cn_test@example.com" {
+	if loaded.MountDir != `D:\Games\OW-ReFS-Folder` || loaded.CapacityGiB != 300 || loaded.CNAccount != "cn_test@example.com" || !loaded.StreamerMode {
 		t.Errorf("loaded config mismatch: %+v", loaded)
 	}
 	if loaded.LastDedupSeason != "2.26" || loaded.LastDedupBytes != 123456789 {
 		t.Errorf("loaded dedup fields mismatch: %+v", loaded)
+	}
+
+	// Legacy config.json (only driveLetter, no mountDir) derives MountDir in memory without mutating file
+	legacyJSON := `{"runtimeDir":"D:\\LegacyRuntime","driveLetter":"R","capacityGiB":200,"volumeLabel":"Overwatch-ReFS"}`
+	if err := os.WriteFile(DefaultConfigPath(), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy json: %v", err)
+	}
+	legacyLoaded, _, err := Load()
+	if err != nil {
+		t.Fatalf("Load() legacy error: %v", err)
+	}
+	if legacyLoaded.MountDir != `D:\LegacyRuntime\Mount` {
+		t.Errorf("legacy MountDir = %q, want %q", legacyLoaded.MountDir, `D:\LegacyRuntime\Mount`)
+	}
+	rawAfter, _ := os.ReadFile(DefaultConfigPath())
+	if string(rawAfter) != legacyJSON {
+		t.Errorf("Load() must not mutate existing legacy config.json on disk")
 	}
 
 	// Save rejects invalid config
@@ -211,7 +278,7 @@ func TestLoadAutoImportsPSD1(t *testing.T) {
 		t.Fatalf("mkdir: %v", err)
 	}
 	psd1 := filepath.Join(runtimeDir, "settings.psd1")
-	if err := os.WriteFile(psd1, []byte("@{\n  DriveLetter = 'V'\n  CapacityGiB = 220\n}\n"), 0o600); err != nil {
+	if err := os.WriteFile(psd1, []byte("@{\n  MountDir = 'D:\\CustomMount'\n  CapacityGiB = 220\n}\n"), 0o600); err != nil {
 		t.Fatalf("write psd1: %v", err)
 	}
 
@@ -219,7 +286,7 @@ func TestLoadAutoImportsPSD1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error: %v", err)
 	}
-	if cfg.DriveLetter != "V" || cfg.CapacityGiB != 220 {
+	if cfg.MountDir != `D:\CustomMount` || cfg.CapacityGiB != 220 {
 		t.Fatalf("expected imported PSD1 values, got %+v", cfg)
 	}
 	if _, err := os.Stat(cfgPath); err != nil {

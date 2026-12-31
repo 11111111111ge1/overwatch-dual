@@ -106,3 +106,26 @@ func TestParseStartupArgs(t *testing.T) {
 		})
 	}
 }
+
+func TestParseAutoMountArgs(t *testing.T) {
+	cases := []struct {
+		name      string
+		args      []string
+		wantAuto  bool
+		wantCfg   string
+	}{
+		{"empty", nil, false, ""},
+		{"normal switch", []string{"--switch", "CN"}, false, ""},
+		{"auto-mount bare", []string{"--auto-mount"}, true, ""},
+		{"auto-mount with config space", []string{"--auto-mount", "--config", `C:\Users\me\AppData\Local\OverwatchDualRefs\config.json`}, true, `C:\Users\me\AppData\Local\OverwatchDualRefs\config.json`},
+		{"auto-mount with config equals quoted", []string{"-auto-mount", `--config="D:\cfg\config.json"`}, true, `D:\cfg\config.json`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotAuto, gotCfg := parseAutoMountArgs(tc.args)
+			if gotAuto != tc.wantAuto || gotCfg != tc.wantCfg {
+				t.Errorf("parseAutoMountArgs(%q) = (%v, %q), want (%v, %q)", tc.args, gotAuto, gotCfg, tc.wantAuto, tc.wantCfg)
+			}
+		})
+	}
+}

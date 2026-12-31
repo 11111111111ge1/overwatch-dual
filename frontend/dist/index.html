@@ -3,425 +3,678 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>守望先锋双服 ReFS & 多账号管理器</title>
+  <title>守望先锋双服 & 多账号管理器</title>
+  <link rel="icon" type="image/png" href="./app-logo.png" />
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
-  <div class="workspace">
-    <!-- LEFT SIDEBAR -->
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-badge">OW</div>
-        <div>
-          <div class="brand-title">双服 ReFS 管理器</div>
-          <div class="brand-sub">五区服多账号 · 快照联动</div>
+  <div class="app-shell">
+    <!-- TOP BAR -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div id="topbar-brand" class="topbar-brand">
+          <div class="brand-logo" aria-hidden="true">
+            <img src="./app-logo.png" alt="" class="brand-logo-img" />
+          </div>
+          <span class="brand-title">战网OW切号器</span>
+          <span id="pill-active" class="pill pill-muted">检测中…</span>
+        </div>
+
+        <div id="topbar-back" class="topbar-back hidden">
+          <button id="btn-nav-back" type="button" class="btn-back" title="返回">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M10.5 3.2L5.7 8L10.5 12.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>返回</span>
+          </button>
+          <span id="topbar-page-title" class="topbar-page-title">设置</span>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="btn-refresh" type="button" class="icon-btn" title="刷新状态" aria-label="刷新状态">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M13.2 8A5.2 5.2 0 1 1 11.6 4.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+              <path d="M11.6 1.8V4.6H8.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button id="btn-open-settings" type="button" class="icon-btn gear-btn" title="设置" aria-label="设置">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z" stroke="currentColor" stroke-width="2" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- CONDITIONAL BANNERS -->
+    <div class="banners-wrap">
+      <div id="quick-banner" class="banner quick-banner hidden">
+        <div class="banner-inner">
+          <div class="quick-banner-left">
+            <span class="spinner"></span>
+            <span id="quick-banner-text">快捷切换模式…</span>
+          </div>
+          <button id="btn-cancel-autoquit" type="button" class="btn btn-ghost btn-xs">留在窗口</button>
         </div>
       </div>
 
-      <div class="side-status">
-        <div id="pill-active" class="pill pill-muted side-pill">检测中…</div>
-        <div class="side-kv">
-          <span>ReFS 盘</span>
-          <strong id="side-drive">--</strong>
-        </div>
-        <div class="side-kv">
-          <span>活动分支</span>
-          <strong id="side-branch">--</strong>
-        </div>
-        <div class="side-kv">
-          <span>当前账号</span>
-          <strong id="side-account" class="mono-ellipsis">--</strong>
-        </div>
-        <div class="side-kv">
-          <span>进程状态</span>
-          <strong id="side-proc">--</strong>
+      <div id="season-banner" class="banner season-banner hidden">
+        <div class="banner-inner">
+          <span id="season-banner-text">检测到新赛季已双服同步，可进行块克隆去重。</span>
+          <button id="btn-dedup-banner" type="button" class="btn btn-primary btn-xs" data-busy-lock>立即校验去重</button>
         </div>
       </div>
 
-      <nav class="side-nav">
-        <button class="nav-item active" data-tab="switch">
-          <span class="nav-dot"></span>
-          <span>多账号切换</span>
-        </button>
-        <button class="nav-item" data-tab="snapshots">
-          <span class="nav-dot"></span>
-          <span>快照管理</span>
-        </button>
-        <button class="nav-item" data-tab="deploy">
-          <span class="nav-dot"></span>
-          <span>ReFS 部署与校验</span>
-        </button>
-        <button class="nav-item" data-tab="settings">
-          <span class="nav-dot"></span>
-          <span>设置</span>
-        </button>
-      </nav>
-
-      <div class="side-footer">
-        <button id="btn-force-kill-game" class="btn btn-danger btn-sm side-kill-btn" title="强制结束 Overwatch.exe 与 NeacLoader.exe（解决国服授权失败卡在“正在游戏中”）">强制关闭游戏</button>
-        <div class="side-quick-btns">
-          <button id="btn-save-cur-snap" class="btn btn-primary btn-sm" style="flex:1;">更新当前快照</button>
-          <button id="btn-refresh" class="btn btn-ghost btn-sm" title="刷新状态">刷新</button>
-        </div>
-      </div>
-    </aside>
-
-    <!-- RIGHT MAIN COLUMN -->
-    <div class="main-col">
-      <div id="quick-banner" class="quick-banner hidden">
-        <div class="quick-banner-left">
-          <span class="spinner"></span>
-          <span id="quick-banner-text">快捷切换模式…</span>
-        </div>
-        <button id="btn-cancel-autoquit" class="btn btn-ghost btn-sm">留在窗口</button>
-      </div>
-
-      <div id="season-banner" class="season-banner hidden">
-        <span id="season-banner-text">检测到新赛季已双服同步，可进行块克隆去重。</span>
-        <button id="btn-dedup-banner" class="btn btn-primary btn-xs" data-busy-lock>立即校验去重</button>
-      </div>
-
-      <div id="setup-banner" class="setup-banner hidden">
-        <span id="setup-banner-text">尚未检测到 ReFS 虚拟盘部署，可点击右侧按钮按步骤完成首次配置（也可在「设置」中打开）。</span>
-        <div style="display:flex;gap:6px;">
-          <button id="btn-open-wizard-banner" class="btn btn-primary btn-xs">进入安装引导</button>
-          <button id="btn-dismiss-setup-banner" class="btn btn-ghost btn-xs">暂不提示</button>
+      <div id="elevated-banner" class="banner elevated-banner hidden">
+        <div class="banner-inner">
+          <span id="elevated-banner-text">当前以管理员身份运行主程序，启动战网可能导致语音/录屏热键失效；建议以普通权限运行，程序会按需申请授权。</span>
+          <button id="btn-dismiss-elevated-banner" type="button" class="btn btn-ghost btn-xs">知道了</button>
         </div>
       </div>
 
-      <div id="toast-bar" class="toast-bar hidden">
-        <span id="toast-text"></span>
-        <button id="btn-open-debug-from-toast" class="btn btn-ghost btn-xs">查看日志</button>
+      <div id="setup-banner" class="banner setup-banner hidden">
+        <div class="banner-inner">
+          <span id="setup-banner-text">尚未检测到双服 VHDX 部署，可按引导完成首次配置。</span>
+          <div class="banner-actions">
+            <button id="btn-open-wizard-banner" type="button" class="btn btn-primary btn-xs">安装引导</button>
+            <button id="btn-dismiss-setup-banner" type="button" class="btn btn-ghost btn-xs">暂不提示</button>
+          </div>
+        </div>
       </div>
 
-      <main class="content">
-        <!-- TAB 1: MULTI-ACCOUNT + DUAL-REFS SWITCH -->
+      <div id="update-banner" class="banner season-banner hidden">
+        <div class="banner-inner">
+          <span id="update-banner-text">发现新版本，可立即下载并校验更新。</span>
+          <div class="banner-actions">
+            <button id="btn-open-update-banner" type="button" class="btn btn-primary btn-xs">查看更新</button>
+            <button id="btn-dismiss-update-banner" type="button" class="btn btn-ghost btn-xs">暂不提示</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="toast-bar" class="banner toast-bar hidden">
+        <div class="banner-inner">
+          <span id="toast-text"></span>
+          <button id="btn-open-debug-from-toast" type="button" class="btn btn-ghost btn-xs">查看日志</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MAIN SCROLL CONTENT -->
+    <main class="content">
+      <div class="content-inner">
+        <!-- VIEW 1 (DEFAULT): MULTI-ACCOUNT SWITCH -->
         <section id="tab-switch" class="panel active">
-          <div class="page-head">
-            <div>
-              <h2>多账号与双服切换</h2>
-              <p>切换任意区服账号时，自动联动切换 ReFS 目录（国服 cn ↔ 国际服 kr）并刷新/合并恢复本地快照。</p>
+          <!-- Quick CN / Global switch -->
+          <div class="quick-switch-block">
+            <div class="switch-hero">
+              <button id="btn-switch-cn" type="button" class="hero-btn">
+                <span class="hero-title">使用国服账号启动</span>
+                <span id="hero-cn-desc" class="hero-desc">--</span>
+              </button>
+              <button id="btn-switch-global" type="button" class="hero-btn">
+                <span class="hero-title">使用国际服账号启动</span>
+                <span id="hero-global-desc" class="hero-desc">--</span>
+              </button>
             </div>
-            <label class="checkbox-label" style="font-size:12px;">
-              <input type="checkbox" id="chk-nolaunch" />
-              <span>仅切目录与账号（不启动战网）</span>
-            </label>
-          </div>
-
-          <div class="status-grid">
-            <div class="card">
-              <div class="card-label">ReFS 虚拟磁盘</div>
-              <div id="st-drive-main" class="card-value">--</div>
-              <div id="st-drive-sub" class="card-sub">--</div>
-            </div>
-            <div class="card">
-              <div class="card-label">活动游戏目录（Overwatch）</div>
-              <div id="st-branch-main" class="card-value">--</div>
-              <div id="st-branch-sub" class="card-sub">--</div>
-            </div>
-            <div class="card">
-              <div class="card-label">当前战网账号与登录态</div>
-              <div id="st-bnet-main" class="card-value">--</div>
-              <div id="st-bnet-sub" class="card-sub">--</div>
-            </div>
-            <div class="card">
-              <div class="card-label">运行中进程</div>
-              <div id="st-proc-main" class="card-value">--</div>
-              <div id="st-proc-sub" class="card-sub">--</div>
+            <div class="switch-options-row">
+              <label class="checkbox-label switch-nolaunch">
+                <input type="checkbox" id="chk-nolaunch" />
+                <span>仅切目录与账号，不启动战网</span>
+              </label>
+              <div class="row-right-inline" style="display:flex;align-items:center;gap:8px;">
+                <button id="btn-mount-inline" type="button" class="btn btn-primary btn-xs hidden" data-busy-lock>
+                  <svg class="uac-shield-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L2.5 3.6V7.7C2.5 11.1 4.9 13.7 8 14.7C11.1 13.7 13.5 11.1 13.5 7.7V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 3.2V13.1" stroke="currentColor" stroke-width="1.1" opacity="0.65"/></svg>
+                  <span>挂载 VHDX</span>
+                </button>
+              </div>
             </div>
           </div>
 
-          <!-- Quick CN / Global Default Buttons -->
-          <div class="switch-hero">
-            <button id="btn-switch-cn" class="hero-btn hero-cn">
-              <span class="hero-tag">快速切换 · CN 国服默认</span>
-              <span class="hero-title">切到国服并启动</span>
-              <span id="hero-cn-desc" class="hero-desc">分支 cn · 默认账号 --</span>
-            </button>
-            <button id="btn-switch-global" class="hero-btn hero-global">
-              <span class="hero-tag">快速切换 · GLOBAL 国际服默认</span>
-              <span class="hero-title">切到国际服并启动</span>
-              <span id="hero-global-desc" class="hero-desc">分支 kr · 默认账号 --</span>
-            </button>
-          </div>
-
-          <!-- Multi-Account Book (All 5 Battle.net Regions: CN/TW/KR/US/EU) -->
-          <div class="card" style="margin-top:14px;">
-            <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+          <!-- Multi-Account Book -->
+          <div class="accounts-card">
+            <div class="accounts-header">
               <div class="region-filters" id="region-filters">
-                <button class="filter-pill active" data-region="ALL">全部区服</button>
-                <button class="filter-pill" data-region="CN">国服 CN</button>
-                <button class="filter-pill" data-region="TW">台服 TW</button>
-                <button class="filter-pill" data-region="KR">亚服 KR</button>
-                <button class="filter-pill" data-region="US">美服 US</button>
-                <button class="filter-pill" data-region="EU">欧服 EU</button>
+                <button type="button" class="filter-tab active" data-region="ALL">全部</button>
+                <button type="button" class="filter-tab" data-region="CN">国服</button>
+                <button type="button" class="filter-tab" data-region="TW">亚服</button>
+                <button type="button" class="filter-tab" data-region="KR">韩服</button>
+                <button type="button" class="filter-tab" data-region="US">美服</button>
+                <button type="button" class="filter-tab" data-region="EU">欧服</button>
               </div>
-              <button id="btn-toggle-add" class="btn btn-primary btn-sm">+ 添加账号</button>
+              <button id="btn-toggle-add" type="button" class="btn btn-secondary btn-xs">+ 添加账号</button>
             </div>
 
-            <!-- Inline Add Account Drawer -->
-            <div id="add-account-box" class="add-box hidden">
-              <div class="add-box-row">
-                <select id="add-region" class="select">
-                  <option value="CN">国服 (CN) → ReFS 国服</option>
-                  <option value="TW">台服 (TW) → ReFS 国际服</option>
-                  <option value="KR">亚服 (KR) → ReFS 国际服</option>
-                  <option value="US">美服 (US) → ReFS 国际服</option>
-                  <option value="EU">欧服 (EU) → ReFS 国际服</option>
-                </select>
-                <input type="text" id="add-account-input" list="saved-accounts-datalist" placeholder="输入邮箱或手机号（或下拉选已记住账号）" />
-                <datalist id="saved-accounts-datalist"></datalist>
-                <input type="text" id="add-note-input" placeholder="备注（可选）" style="max-width:160px;" />
-                <button id="btn-confirm-add" class="btn btn-primary btn-sm">添加到账号本</button>
+            <div id="accounts-table" class="account-list"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: SETTINGS (MERGED GENERAL + SNAPSHOTS + DEPLOY/TOOLS) -->
+        <section id="tab-settings" class="panel">
+          <div class="settings-tabs" role="tablist">
+            <button type="button" class="settings-tab active" data-settings-tab="general" role="tab">常规设置</button>
+            <button type="button" class="settings-tab" data-settings-tab="snapshots" role="tab">快照管理</button>
+            <button type="button" class="settings-tab" data-settings-tab="deploy" role="tab">存储与工具</button>
+          </div>
+
+          <!-- SUB-PANE 1: GENERAL SETTINGS -->
+          <div id="settings-pane-general" class="settings-pane active">
+            <form id="settings-form" class="settings-form">
+              <div class="card">
+                <div class="card-section-title">切换与显示开关</div>
+                <div class="toggle-list">
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="cfg-enableAccountSwitch" />
+                    <span>桌面国/国际双快捷方式切换时同时切默认账号</span>
+                  </label>
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="cfg-enableAuthSnapshot" />
+                    <span>切换账号时自动刷新切出快照并合并恢复目标快照</span>
+                  </label>
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="cfg-autoCloseBattleNet" />
+                    <span>切换前自动优雅关闭战网（不强杀游戏）</span>
+                  </label>
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="cfg-autoDedupOnSeasonUpdate" />
+                    <span>新赛季自动校验去重（版本前两位一致且空闲时自动块克隆去重）</span>
+                  </label>
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="cfg-streamerMode" />
+                    <span>主播模式（对账号邮箱、手机号及含系统用户名的路径自动打码）</span>
+                  </label>
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="cfg-debugMode" />
+                    <span>Debug 模式（弹出可拖动/缩放的实时日志控制台框）</span>
+                  </label>
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="cfg-autoCheckUpdate" />
+                    <span>启动时静默检查 GitHub 新版本</span>
+                  </label>
+                </div>
               </div>
-              <div class="add-box-row" style="margin-top:8px;justify-content:space-between;align-items:center;">
-                <span class="card-sub" style="margin:0;">
-                  新号未登过？选好区服后点右侧按钮，切好 ReFS 目录并启动战网，登录后（勾“记住密码”）自动收录。
-                </span>
-                <div style="display:flex;gap:6px;">
-                  <button id="btn-wait-login" class="btn btn-secondary btn-sm">启动战网并等待新号登录</button>
-                  <button id="btn-cancel-wait" class="btn btn-danger btn-sm hidden">取消等待</button>
+
+              <div class="card">
+                <div class="card-header">
+                  <div class="card-section-title" style="margin:0;">版本与 GitHub 自动更新</div>
+                  <button id="btn-check-update" type="button" class="btn btn-secondary btn-xs" data-busy-lock>检查更新</button>
+                </div>
+                <div class="form-stack" style="margin-top:8px;">
+                  <div class="kv-grid">
+                    <div class="kv-item">
+                      <span class="kv-k">当前版本</span>
+                      <span id="about-version-val" class="kv-v">--</span>
+                    </div>
+                    <div class="kv-item">
+                      <span class="kv-k">更新状态</span>
+                      <span id="about-update-status" class="kv-v">尚未检查</span>
+                    </div>
+                  </div>
+                  <label class="field">
+                    <span>下载加速镜像前缀（可选，留空直连 GitHub）</span>
+                    <input type="text" id="cfg-updateMirror" placeholder="例如：https://gh-proxy.com/（留空直连）" />
+                  </label>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-section-title">默认账号与语言</div>
+                <div class="form-stack">
+                  <label class="field">
+                    <span>国服默认快捷方式账号</span>
+                    <input type="text" id="cfg-cnAccount" />
+                  </label>
+                  <label class="field">
+                    <span>国际服默认快捷方式账号</span>
+                    <input type="text" id="cfg-globalAccount" />
+                  </label>
+                  <div class="field-pair">
+                    <label class="field">
+                      <span>国服启动语言（留空=保持）</span>
+                      <input type="text" id="cfg-cnLanguage" placeholder="留空" />
+                    </label>
+                    <label class="field">
+                      <span>国际服启动语言（留空=保持）</span>
+                      <input type="text" id="cfg-globalLanguage" placeholder="留空" />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-section-title">VHDX 存储与目录配置</div>
+                <div class="form-stack">
+                  <label class="field">
+                    <span>存储模式（自动优先 ReFS，Win10 或失败换差分 VHDX）</span>
+                    <select id="cfg-storageMode" class="select">
+                      <option value="auto">自动（推荐：优先 ReFS，Win10/失败自动换差分 VHDX）</option>
+                      <option value="refs">强制 ReFS VHDX（仅限 Win11 22H2+ Dev Drive）</option>
+                      <option value="diff">强制差分 VHDX（NTFS 父子盘，兼容 Win10 / Win11）</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>运行目录（存放 VHDX 文件）</span>
+                    <div class="input-row">
+                      <input type="text" id="cfg-runtimeDir" />
+                      <button type="button" class="btn btn-secondary btn-sm" data-browse-dir="cfg-runtimeDir">浏览</button>
+                    </div>
+                  </label>
+                  <label class="field">
+                    <span>VHDX 挂载文件夹（空 NTFS 文件夹，不占用盘符）</span>
+                    <div class="input-row">
+                      <input type="text" id="cfg-mountDir" placeholder="留空默认 <运行目录>\Mount" />
+                      <button type="button" class="btn btn-secondary btn-sm" data-browse-dir="cfg-mountDir">浏览</button>
+                    </div>
+                  </label>
+                  <label class="field">
+                    <span>战网启动器（Battle.net Launcher.exe）</span>
+                    <div class="input-row">
+                      <input type="text" id="cfg-launcher" />
+                      <button type="button" class="btn btn-secondary btn-sm" data-browse-file="cfg-launcher">浏览</button>
+                    </div>
+                  </label>
+                  <div class="field-pair-wide">
+                    <label class="field">
+                      <span>虚拟磁盘卷标</span>
+                      <input type="text" id="cfg-volumeLabel" />
+                    </label>
+                    <label class="field">
+                      <span>最大容量 (GiB)</span>
+                      <input type="number" id="cfg-capacityGiB" min="100" max="2048" />
+                    </label>
+                  </div>
+                  <div class="field-pair">
+                    <label class="field">
+                      <span>国服分支 / 区服</span>
+                      <div class="input-row">
+                        <input type="text" id="cfg-cnBranch" placeholder="cn" />
+                        <input type="text" id="cfg-cnRegion" placeholder="CN" />
+                      </div>
+                    </label>
+                    <label class="field">
+                      <span>国际服分支 / 区服</span>
+                      <div class="input-row">
+                        <input type="text" id="cfg-globalBranch" placeholder="kr" />
+                        <input type="text" id="cfg-globalRegion" placeholder="TW" />
+                      </div>
+                    </label>
+                  </div>
+                  <label class="field">
+                    <span>国服源目录（仅首次迁移用）</span>
+                    <div class="input-row">
+                      <input type="text" id="cfg-cnSource" />
+                      <button type="button" class="btn btn-secondary btn-sm" data-browse-dir="cfg-cnSource">浏览</button>
+                    </div>
+                  </label>
+                  <label class="field">
+                    <span>国际服源目录（仅首次迁移用）</span>
+                    <div class="input-row">
+                      <input type="text" id="cfg-globalSource" />
+                      <button type="button" class="btn btn-secondary btn-sm" data-browse-dir="cfg-globalSource">浏览</button>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              <details class="bnet-details card">
+                <summary>高级路径覆盖</summary>
+                <div class="form-stack details-body">
+                  <label class="field">
+                    <span>自定义 Battle.net.config 路径（留空=默认）</span>
+                    <input type="text" id="cfg-battleNetConfigPath" placeholder="%APPDATA%\Battle.net\Battle.net.config" />
+                  </label>
+                  <label class="field">
+                    <span>自定义快照根目录（留空=默认 %LOCALAPPDATA%）</span>
+                    <input type="text" id="cfg-snapshotRoot" placeholder="%LOCALAPPDATA%\OverwatchDualRefs\Snapshots" />
+                  </label>
+                </div>
+              </details>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">保存设置</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- SUB-PANE 2: SNAPSHOTS -->
+          <div id="settings-pane-snapshots" class="settings-pane">
+            <div class="card">
+              <div class="card-header">
+                <div class="card-section-title" style="margin:0;">本地 UnifiedAuth（DPAPI）快照</div>
+                <button id="btn-save-cur-snap-settings" type="button" class="btn btn-primary btn-xs" data-busy-lock>保存当前快照</button>
+              </div>
+              <div id="snap-root-label" class="mono-dim snap-root-path">--</div>
+              <div id="snapshot-table" class="account-list" style="margin-top:10px;"></div>
+              <div class="notice">
+                安全边界：仅备份战网原生的 Windows DPAPI 加密 <code>UnifiedAuth</code> 注册表值，绝不保存明文密码、不触碰 <code>EncryptionKey</code> / <code>CacheDatabase</code> / <code>Identity</code>。换机或换 Windows 用户后 DPAPI 无法解密，重新登录一次即可。
+              </div>
+            </div>
+          </div>
+
+          <!-- SUB-PANE 3: STORAGE & TOOLS -->
+          <div id="settings-pane-deploy" class="settings-pane">
+            <!-- Card 1: Install / Uninstall Wizard -->
+            <div class="card">
+              <div class="card-section-title">安装与卸载引导</div>
+              <div class="card-sub">进入分步引导完成双服 VHDX 文件夹部署与迁移，或安全卸载/删除 VHDX 与本地文件。</div>
+              <div class="btn-row" style="margin-top:10px;">
+                <button type="button" id="btn-settings-install-wizard" class="btn btn-primary btn-sm">首次安装引导</button>
+                <button type="button" id="btn-settings-uninstall-wizard" class="btn btn-danger btn-sm">卸载 VHDX 文件夹</button>
+              </div>
+            </div>
+
+            <!-- Card 2: Common Maintenance -->
+            <div class="card">
+              <div class="card-section-title">常用维护</div>
+              <div class="maint-grid">
+                <button id="btn-mount-quick" type="button" class="btn btn-secondary btn-sm">
+                  <svg class="uac-shield-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L2.5 3.6V7.7C2.5 11.1 4.9 13.7 8 14.7C11.1 13.7 13.5 11.1 13.5 7.7V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 3.2V13.1" stroke="currentColor" stroke-width="1.1" opacity="0.65"/></svg>
+                  <span>挂载 VHDX 文件夹</span>
+                </button>
+                <button id="btn-close-bnet" type="button" class="btn btn-secondary btn-sm">优雅关闭战网</button>
+                <button id="btn-shortcuts-quick" type="button" class="btn btn-secondary btn-sm maint-span-2">更新桌面双快捷方式</button>
+              </div>
+            </div>
+
+            <!-- Card 2b: Boot Auto-Mount Scheduled Task -->
+            <div class="card">
+              <div class="card-header">
+                <div class="card-section-title" style="margin:0;">开机自动挂载（计划任务）</div>
+                <span id="automount-status-pill" class="pill pill-muted">未开启</span>
+              </div>
+              <div id="automount-status-desc" class="card-sub">开机时由 Windows 计划任务以 SYSTEM 权限静默挂载 VHDX 文件夹（含异常断电脏日志自动恢复），日常使用免重复弹管理员授权。</div>
+              <div class="btn-row" style="margin-top:10px;">
+                <button id="btn-automount-enable" type="button" class="btn btn-primary btn-sm" data-busy-lock>
+                  <svg class="uac-shield-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L2.5 3.6V7.7C2.5 11.1 4.9 13.7 8 14.7C11.1 13.7 13.5 11.1 13.5 7.7V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 3.2V13.1" stroke="currentColor" stroke-width="1.1" opacity="0.65"/></svg>
+                  <span id="btn-automount-enable-text">开启开机自动挂载</span>
+                </button>
+                <button id="btn-automount-disable" type="button" class="btn btn-secondary btn-sm hidden" data-busy-lock>
+                  <svg class="uac-shield-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L2.5 3.6V7.7C2.5 11.1 4.9 13.7 8 14.7C11.1 13.7 13.5 11.1 13.5 7.7V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 3.2V13.1" stroke="currentColor" stroke-width="1.1" opacity="0.65"/></svg>
+                  <span>关闭自动挂载</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Card 3: Preflight -->
+            <div class="card">
+              <div class="card-header">
+                <div class="card-section-title" style="margin:0;">环境前置检查</div>
+                <button id="btn-preflight" type="button" class="btn btn-secondary btn-xs">运行检查</button>
+              </div>
+              <div id="preflight-result" class="kv-grid">
+                <div class="mono-dim">点击「运行检查」检测 Windows 版本、ReFS / 差分 VHDX 支持、NTFS 挂载宿主、源目录分支与战网注册路径。</div>
+              </div>
+            </div>
+
+            <!-- Card 4: Toolbox -->
+            <div class="card">
+              <div class="card-section-title">VHDX 存储部署与校验工具箱</div>
+              <div class="tool-list">
+                <div class="tool-item">
+                  <div class="tool-title">1. 新建 VHDX 文件夹（自动适配 ReFS / 差分）</div>
+                  <div class="card-sub">支持 ReFS Dev Drive 时优先新建 ReFS VHDX；Win10、较早 Win11 或 ReFS 创建失败时自动降级为差分基线 VHDX（NTFS），无盘符挂载到空 NTFS 文件夹。</div>
+                  <button id="btn-create-vhdx" type="button" class="btn btn-secondary btn-sm">
+                    <svg class="uac-shield-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L2.5 3.6V7.7C2.5 11.1 4.9 13.7 8 14.7C11.1 13.7 13.5 11.1 13.5 7.7V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 3.2V13.1" stroke="currentColor" stroke-width="1.1" opacity="0.65"/></svg>
+                    <span>新建并挂载 VHDX</span>
+                  </button>
+                </div>
+                <div class="tool-item">
+                  <div class="tool-title">2. 存储自检（ReFS 块克隆 / 差分读写）</div>
+                  <div class="card-sub">ReFS 模式测试 64 MiB 写时复制（若未节省空间且未迁移则自动切换为差分 VHDX）；差分模式校验 NTFS 挂载读写环境。</div>
+                  <button id="btn-test-clone" type="button" class="btn btn-secondary btn-sm">运行存储自检</button>
+                </div>
+                <div class="tool-item">
+                  <div class="tool-title">3. 双服迁移 + SHA256 全量校验</div>
+                  <div class="card-sub">ReFS 模式执行卷内块克隆迁移；差分模式将国服写入只读基线盘并创建国服/国际服双差分盘、智能零写入覆盖国际服（均不改动原源目录）。</div>
+                  <button id="btn-migrate" type="button" class="btn btn-warn btn-sm">开始双服迁移</button>
+                </div>
+                <div class="tool-item">
+                  <div class="tool-title">4. 赛季更新后双服块克隆去重（仅 ReFS）</div>
+                  <div id="dedup-status-desc" class="card-sub">ReFS 模式下比对国服/国际服版本前两位（如 2.26），对两份游戏中 SHA256 完全相同的文件重新进行 ReFS 块克隆去重。</div>
+                  <button id="btn-dedup-deploy" type="button" class="btn btn-primary btn-sm" data-busy-lock>立即校验并块克隆去重</button>
                 </div>
               </div>
             </div>
-
-            <div id="accounts-table" class="snap-list" style="margin-top:10px;"></div>
-          </div>
-
-          <div class="toolbar">
-            <span class="card-sub" style="margin:0;">常用维护</span>
-            <div class="toolbar-right">
-              <button id="btn-mount-quick" class="btn btn-secondary btn-sm">挂载 ReFS 盘</button>
-              <button id="btn-close-bnet" class="btn btn-secondary btn-sm">优雅关闭战网</button>
-              <button id="btn-shortcuts-quick" class="btn btn-secondary btn-sm">更新桌面双快捷方式</button>
-            </div>
           </div>
         </section>
 
-        <!-- TAB 2: SNAPSHOTS -->
-        <section id="tab-snapshots" class="panel">
-          <div class="page-head">
-            <div>
-              <h2>本地 UnifiedAuth（DPAPI）快照</h2>
-              <p>按（账号 × 区服）独立隔离，默认合并恢复以免覆盖其他账号的新令牌。</p>
-            </div>
-          </div>
-          <div class="card">
-            <div class="card-header">
-              <div class="card-label">已保存快照</div>
-              <span id="snap-root-label" class="mono-dim">--</span>
-            </div>
-            <div id="snapshot-table" class="snap-list"></div>
-            <div class="notice">
-              安全边界：仅备份战网原生的 Windows DPAPI 加密 <code>UnifiedAuth</code> 注册表值，绝不保存明文密码、不触碰 <code>EncryptionKey</code> / <code>CacheDatabase</code> / <code>Identity</code>。换机或换 Windows 用户后 DPAPI 无法解密，重新登录一次即可。
-            </div>
-          </div>
-        </section>
-
-        <!-- TAB 3: DEPLOY -->
-        <section id="tab-deploy" class="panel">
-          <div class="page-head">
-            <div>
-              <h2>ReFS 部署与校验工具箱</h2>
-              <p>用于首次创建/挂载 ReFS Dev Drive 虚拟盘、块克隆自检与双服 SHA256 全量迁移。</p>
-            </div>
-          </div>
-          <div class="card">
-            <div class="card-header">
-              <div class="card-label">环境前置检查</div>
-              <button id="btn-preflight" class="btn btn-secondary btn-sm">运行检查</button>
-            </div>
-            <div id="preflight-result" class="kv-grid">
-              <div class="mono-dim">点击「运行检查」检测 Windows Dev Drive、VHDX、源目录分支与战网注册路径。</div>
-            </div>
-          </div>
-
-          <div class="tool-grid" style="margin-top:14px;">
-            <div class="card">
-              <div class="tool-title">1. 新建 ReFS Dev Drive 虚拟盘</div>
-              <div class="card-sub">按「设置」中的路径与容量新建可扩展 VHDX 并格式化为 4 KiB ReFS（需 UAC，绝不触碰物理分区）。</div>
-              <button id="btn-create-vhdx" class="btn btn-secondary" style="margin-top:10px;">新建 VHDX (UAC)</button>
-            </div>
-            <div class="card">
-              <div class="tool-title">2. 挂载已有 ReFS 虚拟盘</div>
-              <div class="card-sub">重启电脑后若虚拟盘未自动挂载，点此或直接切换时均会自动弹出 UAC 安全挂载。</div>
-              <button id="btn-mount-deploy" class="btn btn-secondary" style="margin-top:10px;">挂载 VHDX (UAC)</button>
-            </div>
-            <div class="card">
-              <div class="tool-title">3. ReFS 块克隆自检（64 MiB）</div>
-              <div class="card-sub">生成 64 MiB 随机文件做同卷复制，校验物理空间增量与 1 字节写时复制隔离，随后自动清理。</div>
-              <button id="btn-test-clone" class="btn btn-secondary" style="margin-top:10px;">运行块克隆测试</button>
-            </div>
-            <div class="card">
-              <div class="tool-title">4. 双服克隆迁移 + SHA256 全量校验</div>
-              <div class="card-sub">从国服/国际服源目录迁移到 ReFS 共享块并做全文件 SHA256 校验与定点修复（不改动原源目录）。</div>
-              <button id="btn-migrate" class="btn btn-warn" style="margin-top:10px;">开始双服迁移</button>
-            </div>
-            <div class="card">
-              <div class="tool-title">5. 赛季更新后双服块克隆去重</div>
-              <div id="dedup-status-desc" class="card-sub">比对国服/国际服版本前两位（如 2.26），对两份游戏中 SHA256 完全相同的文件重新进行 ReFS 块克隆去重。</div>
-              <button id="btn-dedup-deploy" class="btn btn-primary" data-busy-lock style="margin-top:10px;">立即校验并块克隆去重</button>
-            </div>
-            <div class="card">
-              <div class="tool-title">6. 更新桌面双快捷方式</div>
-              <div class="card-sub">将桌面的国服/国际服快捷方式指向本 GUI 程序（无黑色命令行窗口，切换完成自动关闭）。</div>
-              <button id="btn-shortcuts-deploy" class="btn btn-secondary" style="margin-top:10px;">创建/更新快捷方式</button>
-            </div>
-          </div>
-        </section>
-
-        <!-- TAB 4: INSTALL / UNINSTALL WIZARD (NO SIDEBAR) -->
+        <!-- VIEW 3: INSTALL / UNINSTALL WIZARD -->
         <section id="tab-wizard" class="panel">
-          <div class="page-head">
-            <div>
-              <h2 id="wizard-title">首次安装引导</h2>
-              <p id="wizard-subtitle">分步完成 ReFS 双服首次部署（支持中断续跑）。</p>
-            </div>
-            <button id="btn-wiz-back" class="btn btn-ghost btn-sm">← 返回</button>
+          <div class="wizard-intro">
+            <h2 id="wizard-title" class="wizard-title">首次安装引导</h2>
+            <p id="wizard-subtitle" class="wizard-subtitle hidden"></p>
           </div>
 
-          <!-- INSTALL WIZARD VIEW -->
+          <!-- INSTALL WIZARD VIEW (NEW) -->
           <div id="wizard-install-view">
-            <div id="wizard-stepper" class="wizard-stepper">
-              <button class="step-chip active" data-step="1"><span class="step-num">1</span><span class="step-label">环境与路径</span></button>
-              <button class="step-chip" data-step="2"><span class="step-num">2</span><span class="step-label">ReFS 虚拟盘</span></button>
-              <button class="step-chip" data-step="3"><span class="step-num">3</span><span class="step-label">自检与迁移</span></button>
-              <button class="step-chip" data-step="4"><span class="step-num">4</span><span class="step-label">绑定战网目录</span></button>
-              <button class="step-chip" data-step="5"><span class="step-num">5</span><span class="step-label">快捷方式与完成</span></button>
-            </div>
+            <!-- PAGE 1: WELCOME -->
+            <div id="wiz-page-welcome" class="card wiz-welcome-card">
+              <div class="wiz-welcome-head">
+                <h3 class="wiz-welcome-title">开始前请先了解以下说明</h3>
+                <p class="wiz-welcome-sub">完成配置后，即可在同一台电脑上共用大部分空间并一键切换国服与国际服。</p>
+              </div>
 
-            <!-- STEP 1: ENV & PATHS -->
-            <div id="wiz-step-1" class="card wiz-step-card">
-              <div class="card-header">
-                <div class="card-label">步骤 1 / 5 · 环境检测与路径配置</div>
-                <div style="display:flex;gap:6px;">
-                  <button id="btn-wiz-autodetect" class="btn btn-secondary btn-sm">自动探测路径</button>
-                  <button id="btn-wiz-recheck-1" class="btn btn-ghost btn-sm">重新检测</button>
+              <div class="wiz-notice-list">
+                <div class="wiz-notice-item">
+                  <div class="wiz-notice-num">1</div>
+                  <div class="wiz-notice-body">
+                    <div class="wiz-notice-title">需要移动游戏文件夹</div>
+                    <div class="wiz-notice-desc">安装时会将游戏文件移动到新目录，本程序也会一并移至该目录，方便集中管理。</div>
+                  </div>
+                </div>
+
+                <div class="wiz-notice-item">
+                  <div class="wiz-notice-num">2</div>
+                  <div class="wiz-notice-body">
+                    <div class="wiz-notice-title">需要游戏已安装</div>
+                    <div class="wiz-notice-desc">请提前安装战网版《守望先锋》。无需 Steam 版，安装完成后可直接卸载 Steam 版以节省空间。</div>
+                  </div>
+                </div>
+
+                <div class="wiz-notice-item">
+                  <div class="wiz-notice-num">3</div>
+                  <div class="wiz-notice-body">
+                    <div class="wiz-notice-title">预留临时空间</div>
+                    <div class="wiz-notice-desc">安装过程可能需要占用约 200 GB 磁盘空间，安装完毕后会自动释放。</div>
+                  </div>
+                </div>
+
+                <div class="wiz-notice-item wiz-notice-item-warn">
+                  <div class="wiz-notice-num">4</div>
+                  <div class="wiz-notice-body">
+                    <div class="wiz-notice-title">请勿手动操作游戏目录</div>
+                    <div class="wiz-notice-desc">游戏通过 VHDX 虚拟磁盘管理，直接访问可能报错。如需移动或卸载游戏，请通过本程序操作。</div>
+                  </div>
                 </div>
               </div>
-              <div id="wiz-env-grid" class="kv-grid" style="margin-bottom:14px;"></div>
 
-              <div class="form-grid">
-                <label>
-                  <span>运行目录（存放 Overwatch-ReFS.vhdx，需纯 ASCII 路径）</span>
-                  <div class="input-row">
-                    <input type="text" id="wiz-runtimeDir" />
-                    <button type="button" class="btn btn-ghost btn-sm" data-browse-dir="wiz-runtimeDir">浏览</button>
-                  </div>
-                </label>
-                <label>
-                  <span>战网启动器（Battle.net Launcher.exe）</span>
-                  <div class="input-row">
-                    <input type="text" id="wiz-launcher" />
-                    <button type="button" class="btn btn-ghost btn-sm" data-browse-file="wiz-launcher">浏览</button>
-                  </div>
-                </label>
-                <label>
-                  <span>ReFS 盘符（D-Z）与最大容量（GiB）</span>
-                  <div class="input-row">
-                    <input type="text" id="wiz-driveLetter" maxlength="1" style="max-width:72px;" />
-                    <input type="number" id="wiz-capacityGiB" min="100" max="2048" />
-                  </div>
-                </label>
-                <label>
-                  <span>ReFS 卷标</span>
-                  <input type="text" id="wiz-volumeLabel" />
-                </label>
-                <label>
-                  <span>国服游戏源目录（.build.info 为 cn）</span>
-                  <div class="input-row">
-                    <input type="text" id="wiz-cnSource" />
-                    <button type="button" class="btn btn-ghost btn-sm" data-browse-dir="wiz-cnSource">浏览</button>
-                  </div>
-                </label>
-                <label>
-                  <span>国际服游戏源目录（.build.info 为 kr）</span>
-                  <div class="input-row">
-                    <input type="text" id="wiz-globalSource" />
-                    <button type="button" class="btn btn-ghost btn-sm" data-browse-dir="wiz-globalSource">浏览</button>
-                  </div>
-                </label>
-              </div>
-              <div class="wiz-step-actions">
-                <button id="btn-wiz-save-step1" class="btn btn-primary" data-busy-lock>保存配置并进入下一步</button>
+              <div class="wiz-welcome-actions">
+                <button id="btn-wiz-welcome-cancel" type="button" class="btn btn-ghost">暂不安装</button>
+                <button id="btn-wiz-welcome-start" type="button" class="btn btn-primary">我已了解，开始安装 →</button>
               </div>
             </div>
 
-            <!-- STEP 2: CREATE / MOUNT VHDX -->
-            <div id="wiz-step-2" class="card wiz-step-card hidden">
-              <div class="card-header">
-                <div class="card-label">步骤 2 / 5 · 创建或挂载 ReFS Dev Drive 虚拟磁盘</div>
-                <span id="wiz-step2-badge" class="pill pill-muted">检测中…</span>
+            <!-- PAGE 2: LOCATE GAME FILES -->
+            <div id="wiz-page-locate" class="card wiz-welcome-card hidden">
+              <div class="wiz-welcome-head">
+                <h3 class="wiz-welcome-title">请告诉我游戏文件在哪里</h3>
+                <p id="wiz2-status-hint" class="wiz-welcome-sub">正在自动检测战网与游戏目录…</p>
               </div>
-              <p id="wiz-step2-desc" class="card-sub" style="margin-bottom:12px;">
-                将创建一个独立的可扩展 VHDX 文件并格式化为 4 KiB ReFS Dev Drive，绝不触碰任何物理磁盘分区。
-              </p>
-              <div id="wiz-step2-info" class="kv-grid" style="margin-bottom:12px;"></div>
-              <div class="wiz-step-actions">
-                <button id="btn-wiz-create-vhdx" class="btn btn-primary" data-busy-lock>新建 ReFS 虚拟盘 (UAC)</button>
-                <button id="btn-wiz-mount-vhdx" class="btn btn-secondary" data-busy-lock>挂载已有虚拟盘 (UAC)</button>
+
+              <div class="form-stack">
+                <label class="field">
+                  <span>战网启动器</span>
+                  <div class="input-row">
+                    <input type="text" id="wiz2-launcher" placeholder="例如：C:\Program Files (x86)\Battle.net\Battle.net Launcher.exe" />
+                    <button type="button" class="btn btn-secondary btn-sm" data-browse-file="wiz2-launcher">浏览</button>
+                  </div>
+                </label>
+
+                <label class="field">
+                  <span>游戏目录</span>
+                  <div class="input-row">
+                    <input type="text" id="wiz2-gameDir" placeholder="例如：D:\Games\Overwatch" />
+                    <button type="button" class="btn btn-secondary btn-sm" data-browse-dir="wiz2-gameDir">浏览</button>
+                  </div>
+                </label>
+              </div>
+
+              <div class="wiz-welcome-actions">
+                <button id="btn-wiz2-prev" type="button" class="btn btn-ghost">← 上一步</button>
+                <button id="btn-wiz2-next" type="button" class="btn btn-primary" data-busy-lock>下一步 →</button>
               </div>
             </div>
 
-            <!-- STEP 3: BLOCK CLONE TEST & MIGRATE -->
-            <div id="wiz-step-3" class="card wiz-step-card hidden">
-              <div class="card-header">
-                <div class="card-label">步骤 3 / 5 · 块克隆自检与双服克隆迁移</div>
-                <span id="wiz-step3-badge" class="pill pill-muted">检测中…</span>
+            <!-- PAGE 3: CHOOSE INSTALL DISK & PATH -->
+            <div id="wiz-page-target" class="card wiz-welcome-card hidden">
+              <div class="wiz-welcome-head">
+                <h3 class="wiz-welcome-title">游戏想安装在哪里？</h3>
+                <p class="wiz-welcome-sub">请选择目标磁盘（需至少 200 GB 可用空间；下一步将请求一次管理员授权以创建并挂载虚拟磁盘）。</p>
               </div>
-              <p class="card-sub" style="margin-bottom:12px;">
-                建议先运行 64 MiB 块克隆自检确认 ReFS 写时复制生效，再执行双服迁移（复制国服 → 卷内块克隆 → 覆盖国际服差异 → 全量 SHA256 校验）。原源目录保持不变。
-              </p>
-              <div id="wiz-step3-info" class="kv-grid" style="margin-bottom:12px;"></div>
-              <div id="wiz-clone-result" class="notice hidden" style="margin-bottom:12px;"></div>
-              <div class="wiz-step-actions">
-                <button id="btn-wiz-test-clone" class="btn btn-secondary" data-busy-lock>1. 运行 64 MiB 块克隆自检</button>
-                <button id="btn-wiz-migrate" class="btn btn-primary" data-busy-lock>2. 开始双服克隆迁移与校验</button>
+
+              <div id="wiz3-disk-list" class="wiz3-disk-list">
+                <div class="mono-dim">正在检测磁盘信息…</div>
+              </div>
+
+              <label class="field">
+                <span>安装位置</span>
+                <div class="input-row">
+                  <input type="text" id="wiz3-runtimeDir" placeholder="例如：D:\Overwatch-Dual" />
+                  <button type="button" class="btn btn-secondary btn-sm" data-browse-dir="wiz3-runtimeDir">浏览</button>
+                </div>
+              </label>
+
+              <details class="bnet-details wiz3-advanced">
+                <summary>高级（VHDX 设置）</summary>
+                <div class="form-stack details-body">
+                  <label class="field">
+                    <span>存储模式</span>
+                    <select id="wiz3-storageMode" class="select">
+                      <option value="auto">自动（推荐：优先 ReFS，Win10/失败自动换差分 VHDX）</option>
+                      <option value="refs">仅使用 ReFS VHDX（需 Win11 22H2+ Dev Drive）</option>
+                      <option value="diff">使用差分 VHDX（NTFS 父子盘，兼容 Win10 / Win11）</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>VHDX 挂载文件夹（留空默认 &lt;安装位置&gt;\Mount）</span>
+                    <div class="input-row">
+                      <input type="text" id="wiz3-mountDir" placeholder="留空默认 <安装位置>\Mount" />
+                      <button type="button" class="btn btn-secondary btn-sm" data-browse-dir="wiz3-mountDir">浏览</button>
+                    </div>
+                  </label>
+                  <div class="field-pair-wide">
+                    <label class="field">
+                      <span>虚拟磁盘卷标</span>
+                      <input type="text" id="wiz3-volumeLabel" />
+                    </label>
+                    <label class="field">
+                      <span>最大容量 (GiB)</span>
+                      <input type="number" id="wiz3-capacityGiB" min="100" max="2048" />
+                    </label>
+                  </div>
+                </div>
+              </details>
+
+              <div class="wiz-welcome-actions">
+                <button id="btn-wiz3-prev" type="button" class="btn btn-ghost">← 上一步</button>
+                <button id="btn-wiz3-next" type="button" class="btn btn-primary" data-busy-lock>
+                  <svg class="uac-shield-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5L2.5 3.6V7.7C2.5 11.1 4.9 13.7 8 14.7C11.1 13.7 13.5 11.1 13.5 7.7V3.6L8 1.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 3.2V13.1" stroke="currentColor" stroke-width="1.1" opacity="0.65"/></svg>
+                  <span>开始迁移游戏文件 →</span>
+                </button>
               </div>
             </div>
 
-            <!-- STEP 4: BIND PRODUCT.DB -->
-            <div id="wiz-step-4" class="card wiz-step-card hidden">
-              <div class="card-header">
-                <div class="card-label">步骤 4 / 5 · 在战网中绑定活动游戏目录</div>
-                <span id="wiz-step4-badge" class="pill pill-muted">检测中…</span>
+            <!-- PAGE 4: MIGRATION PROGRESS -->
+            <div id="wiz-page-migrate" class="card wiz-welcome-card hidden">
+              <div class="wiz-welcome-head">
+                <h3 id="wiz4-title" class="wiz-welcome-title">正在迁移游戏文件…</h3>
+                <p id="wiz4-subtitle" class="wiz-welcome-sub">迁移过程中请勿关闭本程序或手动操作游戏目录。</p>
               </div>
-              <div class="notice" style="margin-top:0;margin-bottom:12px;">
-                <div><strong>操作指引：</strong></div>
-                <div style="margin-top:4px;">1. 点击下方「启动战网客户端」，切换到《守望先锋》游戏页；</div>
-                <div>2. 点击「开始」旁边的齿轮图标（或「定位游戏 / Locate the game」）；</div>
-                <div>3. 选择固定活动目录：<code id="wiz-active-dir-code">R:\Overwatch</code>，等待战网校验完成；</div>
-                <div>4. 完成后点击下方「重新检测绑定状态」。</div>
+
+              <div class="wiz4-progress-track">
+                <div id="wiz4-progress-bar" class="wiz4-progress-bar" style="width: 8%;"></div>
               </div>
-              <div class="wiz-step-actions">
-                <button id="btn-wiz-copy-active" class="btn btn-secondary">复制活动目录路径</button>
-                <button id="btn-wiz-launch-bnet" class="btn btn-primary" data-busy-lock>启动战网客户端</button>
-                <button id="btn-wiz-recheck-4" class="btn btn-ghost">重新检测绑定状态</button>
+
+              <div id="wiz4-steps" class="wiz4-step-list">
+                <div class="wiz4-step" data-mstep="vhdx">
+                  <span class="wiz4-step-dot"></span>
+                  <span class="wiz4-step-label">创建 / 挂载 VHDX 文件夹（需管理员授权）</span>
+                  <span class="wiz4-step-status">等待中</span>
+                </div>
+                <div class="wiz4-step" data-mstep="check">
+                  <span class="wiz4-step-dot"></span>
+                  <span class="wiz4-step-label">存储自检（块克隆 / 读写校验）</span>
+                  <span class="wiz4-step-status">等待中</span>
+                </div>
+                <div class="wiz4-step" data-mstep="migrate">
+                  <span class="wiz4-step-dot"></span>
+                  <span class="wiz4-step-label">迁移游戏文件并执行 SHA256 校验</span>
+                  <span class="wiz4-step-status">等待中</span>
+                </div>
+              </div>
+
+              <div id="wiz4-error-box" class="notice hidden"></div>
+
+              <div class="wiz-welcome-actions">
+                <button id="btn-wiz4-prev" type="button" class="btn btn-ghost">← 上一步</button>
+                <button id="btn-wiz4-retry" type="button" class="btn btn-secondary hidden">重试迁移</button>
+                <button id="btn-wiz4-next" type="button" class="btn btn-primary" disabled>下一步 →</button>
               </div>
             </div>
 
-            <!-- STEP 5: SHORTCUTS & DONE -->
-            <div id="wiz-step-5" class="card wiz-step-card hidden">
-              <div class="card-header">
-                <div class="card-label">步骤 5 / 5 · 创建桌面快捷方式并完成部署</div>
-                <span id="wiz-step5-badge" class="pill pill-muted">检测中…</span>
+            <!-- PAGE 5: LOGIN ACCOUNT & BIND DIR -->
+            <div id="wiz-page-login" class="card wiz-welcome-card hidden">
+              <div class="wiz-welcome-head">
+                <h3 class="wiz-welcome-title">开始登录账号</h3>
+                <p class="wiz-welcome-sub">可依次登录多个区服账号，登录成功后会自动保存登录状态，之后即可一键切换。</p>
               </div>
-              <p class="card-sub" style="margin-bottom:12px;">
-                创建无黑框 GUI 快捷方式（<code>守望先锋-国服（ReFS）.lnk</code> 与 <code>守望先锋-国际服（ReFS）.lnk</code>），双击即可自动切换目录、账号与快照并启动战网。
-              </p>
-              <div id="wiz-step5-summary" class="kv-grid" style="margin-bottom:12px;"></div>
-              <div class="wiz-step-actions">
-                <button id="btn-wiz-shortcuts" class="btn btn-primary" data-busy-lock>创建 / 更新桌面双快捷方式</button>
-                <button id="btn-wiz-go-switch" class="btn btn-secondary">前往多账号切换</button>
-              </div>
-            </div>
 
-            <div class="toolbar">
-              <button id="btn-wiz-prev" class="btn btn-ghost btn-sm">← 上一步</button>
-              <span id="wiz-progress-text" class="card-sub" style="margin:0;">--</span>
-              <div style="display:flex;gap:6px;">
-                <button id="btn-wiz-refresh" class="btn btn-ghost btn-sm">刷新向导状态</button>
-                <button id="btn-wiz-next" class="btn btn-secondary btn-sm">下一步 →</button>
+              <div class="wiz5-bind-box">
+                <div class="wiz5-bind-head">
+                  <span class="wiz5-bind-title">请在战网中重新指定游戏目录</span>
+                  <span id="wiz5-bind-badge" class="pill pill-muted">未绑定</span>
+                </div>
+                <p class="wiz5-bind-desc">点击战网「进入游戏」旁的齿轮图标 → <strong>「游戏设置」</strong> → 在「安装位置」右侧点击<strong>「使用另一个文件夹」</strong>，选择下方目录并点击「完成」：</p>
+                <div class="wiz5-bind-path-row">
+                  <code id="wiz5-active-dir-code" class="wiz5-path-code">C:\Overwatch-Dual\Mount\Overwatch</code>
+                  <button id="btn-wiz5-copy-dir" type="button" class="btn btn-secondary btn-xs">复制路径</button>
+                  <button id="btn-wiz5-launch-bnet" type="button" class="btn btn-secondary btn-xs hidden">启动战网</button>
+                  <button id="btn-wiz5-recheck-bind" type="button" class="btn btn-ghost btn-xs" title="只读检查战网是否已把游戏目录指向上述路径">检测绑定</button>
+                </div>
+                <img src="./bnet-game-options.png" alt="战网进入游戏旁的选项齿轮按钮示意图" class="wiz5-bind-img" />
+              </div>
+
+              <div class="wiz5-accounts-section">
+                <div class="accounts-header">
+                  <div class="region-filters" id="wiz5-region-filters">
+                    <button type="button" class="filter-tab active" data-region="ALL">全部</button>
+                    <button type="button" class="filter-tab" data-region="CN">国服</button>
+                    <button type="button" class="filter-tab" data-region="TW">亚服</button>
+                    <button type="button" class="filter-tab" data-region="KR">韩服</button>
+                    <button type="button" class="filter-tab" data-region="US">美服</button>
+                    <button type="button" class="filter-tab" data-region="EU">欧服</button>
+                  </div>
+                  <button id="btn-wiz5-add-account" type="button" class="btn btn-primary btn-xs">+ 添加账号</button>
+                </div>
+                <div id="wiz5-accounts-list" class="account-list"></div>
+              </div>
+
+              <div class="wiz5-finish-checks">
+                <label class="checkbox-label wiz5-shortcut-check">
+                  <input type="checkbox" id="wiz5-create-shortcuts" checked />
+                  <span>创建桌面快捷方式（国服 / 国际服一键启动）</span>
+                </label>
+                <label class="checkbox-label wiz5-shortcut-check">
+                  <input type="checkbox" id="wiz5-enable-automount" checked />
+                  <span id="wiz5-automount-label">开启开机自动挂载 VHDX（重启后静默挂载，日常切服免管理员弹窗 · 需一次授权）</span>
+                </label>
+              </div>
+
+              <div class="wiz-welcome-actions">
+                <button id="btn-wiz5-prev" type="button" class="btn btn-ghost">← 上一步</button>
+                <button id="btn-wiz5-skip" type="button" class="btn btn-ghost">跳过，稍后添加</button>
+                <button id="btn-wiz5-done" type="button" class="btn btn-primary">完成安装</button>
               </div>
             </div>
           </div>
@@ -430,40 +683,42 @@
           <div id="wizard-uninstall-view" class="hidden">
             <div class="card">
               <div class="card-header">
-                <div class="card-label">快捷清理方案</div>
-                <button id="btn-uninst-refresh" class="btn btn-ghost btn-sm">刷新预览</button>
+                <div class="card-section-title" style="margin:0;">快捷清理方案</div>
+                <button id="btn-uninst-refresh" type="button" class="btn btn-ghost btn-xs">刷新预览</button>
               </div>
-              <div class="preset-row">
-                <button id="btn-preset-light" class="btn btn-secondary btn-sm">仅删快捷方式与配置（保留 VHDX）</button>
-                <button id="btn-preset-dismount" class="btn btn-secondary btn-sm">弹出 VHDX 并删快捷方式（保留磁盘文件）</button>
-                <button id="btn-preset-full" class="btn btn-danger btn-sm">完全卸载并删除 VHDX（释放全部空间）</button>
+              <div class="preset-stack">
+                <button id="btn-preset-light" type="button" class="btn btn-secondary btn-sm">仅删快捷方式与配置（保留 VHDX）</button>
+                <button id="btn-preset-dismount" type="button" class="btn btn-secondary btn-sm">卸载 VHDX 文件夹并删快捷方式（保留磁盘文件）</button>
+                <button id="btn-preset-full" type="button" class="btn btn-danger btn-sm">完全卸载并删除 VHDX（释放全部空间）</button>
               </div>
             </div>
 
-            <div class="card" style="margin-top:12px;">
+            <div class="card">
               <div class="card-header">
-                <div class="card-label">当前受管项目预览</div>
-                <button id="btn-uninst-close-bnet" class="btn btn-secondary btn-sm hidden" data-busy-lock>优雅关闭战网</button>
+                <div class="card-section-title" style="margin:0;">当前受管项目预览</div>
+                <button id="btn-uninst-close-bnet" type="button" class="btn btn-secondary btn-xs hidden" data-busy-lock>优雅关闭战网</button>
               </div>
               <div id="uninst-preview-grid" class="kv-grid"></div>
             </div>
 
-            <div class="card" style="margin-top:12px;">
-              <div class="card-header">
-                <div class="card-label">选择要卸载 / 清理的内容</div>
-              </div>
-              <div class="toggle-row" style="border:none;padding:0;background:transparent;">
+            <div class="card">
+              <div class="card-section-title">选择要卸载 / 清理的内容</div>
+              <div class="toggle-list">
                 <label class="checkbox-label">
                   <input type="checkbox" id="uninst-shortcuts" checked />
                   <span id="uninst-shortcuts-label">删除本工具创建的桌面快捷方式</span>
                 </label>
                 <label class="checkbox-label">
+                  <input type="checkbox" id="uninst-automount" />
+                  <span id="uninst-automount-label">移除开机自动挂载计划任务（需要 UAC）</span>
+                </label>
+                <label class="checkbox-label">
                   <input type="checkbox" id="uninst-dismount" />
-                  <span id="uninst-dismount-label">安全卸载（弹出）ReFS 虚拟磁盘（需要 UAC）</span>
+                  <span id="uninst-dismount-label">安全卸载 ReFS VHDX 文件夹（需要 UAC）</span>
                 </label>
                 <label class="checkbox-label">
                   <input type="checkbox" id="uninst-delete-vhdx" />
-                  <span id="uninst-delete-vhdx-label" style="color:#ff9e9e;">永久删除 ReFS 虚拟磁盘文件（Overwatch-ReFS.vhdx，包含其中的双服游戏副本）</span>
+                  <span id="uninst-delete-vhdx-label" style="color:#ff9e9e;">永久删除 ReFS VHDX 文件（Overwatch-ReFS.vhdx，包含其中的双服游戏副本）</span>
                 </label>
                 <label class="checkbox-label">
                   <input type="checkbox" id="uninst-snapshots" />
@@ -478,7 +733,7 @@
               <div id="uninst-danger-guard" class="danger-guard hidden">
                 <label class="checkbox-label">
                   <input type="checkbox" id="uninst-confirm-danger" />
-                  <span>我已知晓：删除 <code>Overwatch-ReFS.vhdx</code> 将永久移除虚拟盘内的游戏副本且无法撤销（若需继续游玩，请在战网中重新定位原游戏目录）。</span>
+                  <span id="uninst-danger-text">我已知晓：删除受管 VHDX 文件将永久移除其中的双服游戏副本且无法撤销（若需继续游玩，请在战网中重新定位原游戏目录）。</span>
                 </label>
               </div>
 
@@ -486,159 +741,29 @@
                 安全承诺：卸载过程<strong>绝不会</strong>修改或删除你的原始游戏源目录、战网客户端、<code>Battle.net.config</code> 或 Windows 注册表中的 <code>UnifiedAuth</code> 登录态。
               </div>
 
-              <div class="wiz-step-actions" style="margin-top:14px;">
-                <button id="btn-run-uninstall" class="btn btn-danger" data-busy-lock>执行卸载 / 清理</button>
+              <div class="wiz-step-actions">
+                <button id="btn-run-uninstall" type="button" class="btn btn-danger" data-busy-lock>执行卸载 / 清理</button>
               </div>
             </div>
 
-            <div id="uninst-result-card" class="card hidden" style="margin-top:12px;">
+            <div id="uninst-result-card" class="card hidden">
               <div class="card-header">
-                <div class="card-label">卸载结果</div>
+                <div class="card-section-title" style="margin:0;">卸载结果</div>
                 <span id="uninst-result-pill" class="pill pill-muted">--</span>
               </div>
               <div id="uninst-result-body" class="card-sub"></div>
             </div>
           </div>
         </section>
+      </div>
+    </main>
 
-        <!-- TAB 5: SETTINGS -->
-        <section id="tab-settings" class="panel">
-          <div class="page-head">
-            <div>
-              <h2>系统设置</h2>
-              <p>配置 ReFS 虚拟盘路径、战网启动器、默认快捷方式账号及快照选项。</p>
-            </div>
-          </div>
-          <form id="settings-form" class="settings-form">
-            <div class="form-section-title">ReFS 与目录配置</div>
-            <div class="form-grid">
-              <label>
-                <span>运行目录（存放 Overwatch-ReFS.vhdx）</span>
-                <div class="input-row">
-                  <input type="text" id="cfg-runtimeDir" />
-                  <button type="button" class="btn btn-ghost btn-sm" data-browse-dir="cfg-runtimeDir">浏览</button>
-                </div>
-              </label>
-              <label>
-                <span>战网启动器（Battle.net Launcher.exe / Battle.net.exe）</span>
-                <div class="input-row">
-                  <input type="text" id="cfg-launcher" />
-                  <button type="button" class="btn btn-ghost btn-sm" data-browse-file="cfg-launcher">浏览</button>
-                </div>
-              </label>
-              <label>
-                <span>盘符（D-Z）</span>
-                <input type="text" id="cfg-driveLetter" maxlength="1" />
-              </label>
-              <label>
-                <span>ReFS 卷标</span>
-                <input type="text" id="cfg-volumeLabel" />
-              </label>
-              <label>
-                <span>VHDX 最大容量（GiB）</span>
-                <input type="number" id="cfg-capacityGiB" min="100" max="2048" />
-              </label>
-              <label>
-                <span>国服分支 / 默认区服代码</span>
-                <div class="input-row">
-                  <input type="text" id="cfg-cnBranch" placeholder="cn" />
-                  <input type="text" id="cfg-cnRegion" placeholder="CN" />
-                </div>
-              </label>
-              <label>
-                <span>国际服分支 / 默认区服代码</span>
-                <div class="input-row">
-                  <input type="text" id="cfg-globalBranch" placeholder="kr" />
-                  <input type="text" id="cfg-globalRegion" placeholder="TW" />
-                </div>
-              </label>
-              <label>
-                <span>国服源目录（仅首次迁移用）</span>
-                <div class="input-row">
-                  <input type="text" id="cfg-cnSource" />
-                  <button type="button" class="btn btn-ghost btn-sm" data-browse-dir="cfg-cnSource">浏览</button>
-                </div>
-              </label>
-              <label>
-                <span>国际服源目录（仅首次迁移用）</span>
-                <div class="input-row">
-                  <input type="text" id="cfg-globalSource" />
-                  <button type="button" class="btn btn-ghost btn-sm" data-browse-dir="cfg-globalSource">浏览</button>
-                </div>
-              </label>
-            </div>
-
-            <div class="form-section-title" style="margin-top:16px;">默认快捷方式账号与快照开关</div>
-            <div class="toggle-row">
-              <label class="checkbox-label">
-                <input type="checkbox" id="cfg-enableAccountSwitch" />
-                <span>桌面国/国际双快捷方式切换时同时切默认账号</span>
-              </label>
-              <label class="checkbox-label">
-                <input type="checkbox" id="cfg-enableAuthSnapshot" />
-                <span>切换账号时自动刷新切出快照并合并恢复目标快照</span>
-              </label>
-              <label class="checkbox-label">
-                <input type="checkbox" id="cfg-autoCloseBattleNet" />
-                <span>切换前自动优雅关闭战网（不强杀游戏）</span>
-              </label>
-              <label class="checkbox-label">
-                <input type="checkbox" id="cfg-autoDedupOnSeasonUpdate" />
-                <span>新赛季自动校验去重（国服与国际服版本号前两位一致且为新赛季时，空闲打开管理器自动执行 ReFS 块克隆去重）</span>
-              </label>
-              <label class="checkbox-label">
-                <input type="checkbox" id="cfg-debugMode" />
-                <span>Debug 模式（单独拉出可拖动/缩放的实时日志控制台框）</span>
-              </label>
-            </div>
-
-            <div class="form-grid" style="margin-top:10px;">
-              <label>
-                <span>国服默认快捷方式账号</span>
-                <input type="text" id="cfg-cnAccount" />
-              </label>
-              <label>
-                <span>国际服默认快捷方式账号</span>
-                <input type="text" id="cfg-globalAccount" />
-              </label>
-              <label>
-                <span>国服启动语言（留空=保留当前界面语言）</span>
-                <input type="text" id="cfg-cnLanguage" placeholder="留空" />
-              </label>
-              <label>
-                <span>国际服启动语言（留空=保留当前界面语言）</span>
-                <input type="text" id="cfg-globalLanguage" placeholder="留空" />
-              </label>
-              <label>
-                <span>自定义 Battle.net.config 路径（留空=默认）</span>
-                <input type="text" id="cfg-battleNetConfigPath" placeholder="%APPDATA%\Battle.net\Battle.net.config" />
-              </label>
-              <label>
-                <span>自定义快照根目录（留空=默认 %LOCALAPPDATA%）</span>
-                <input type="text" id="cfg-snapshotRoot" placeholder="%LOCALAPPDATA%\OverwatchDualRefs\Snapshots" />
-              </label>
-            </div>
-
-            <div class="form-actions">
-              <button type="submit" class="btn btn-primary">保存设置</button>
-            </div>
-          </form>
-
-          <div class="card settings-wizard-card">
-            <div class="card-header" style="margin-bottom:8px;">
-              <div class="card-label">安装与卸载引导</div>
-            </div>
-            <div class="settings-wizard-row">
-              <div class="card-sub" style="margin:0;">进入独立的安装引导完成 ReFS 虚拟盘部署与迁移，或进入卸载引导安全弹出/删除虚拟卷与本地文件。</div>
-              <div class="settings-wizard-actions">
-                <button type="button" id="btn-settings-install-wizard" class="btn btn-secondary btn-sm">安装引导</button>
-                <button type="button" id="btn-settings-uninstall-wizard" class="btn btn-danger btn-sm">卸载虚拟卷</button>
-              </div>
-            </div>
-          </div>
-        </section>
-      </main>
-    </div>
+    <!-- BOTTOM ACTION FOOTER (PRIMARY VIEW ONLY) -->
+    <footer id="main-footer" class="main-footer">
+      <div class="footer-inner">
+        <button id="btn-force-kill-game" type="button" class="btn btn-danger-outline btn-sm" title="强制结束 Overwatch.exe 与 NeacLoader.exe（解决国服授权失败卡在“正在游戏中”）">强制关闭游戏</button>
+      </div>
+    </footer>
   </div>
 
   <!-- FORCE KILL / GAME LAUNCH STALLED MODAL -->
@@ -649,11 +774,79 @@
         <h3 id="game-kill-modal-title" class="modal-title">检测到游戏可能未启动成功</h3>
       </div>
       <p id="game-kill-modal-desc" class="modal-desc">
-        后台进程 <code>NeacLoader.exe</code> 已运行超过 30 秒，但未检测到《守望先锋》启动。是否强制关闭游戏？
+        可能是国服管理员权限授权失败导致战网卡在“正在游戏中”，是否强制关闭游戏？
       </p>
       <div class="modal-actions">
-        <button id="btn-kill-modal-cancel" class="btn btn-ghost btn-sm">暂不关闭</button>
-        <button id="btn-kill-modal-confirm" class="btn btn-danger btn-sm">强制关闭游戏</button>
+        <button id="btn-kill-modal-cancel" type="button" class="btn btn-ghost btn-sm">暂不关闭</button>
+        <button id="btn-kill-modal-confirm" type="button" class="btn btn-danger btn-sm">强制关闭游戏</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ADD ACCOUNT MODAL -->
+  <div id="add-account-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="add-account-modal-title">
+      <div class="modal-header">
+        <h3 id="add-account-modal-title" class="modal-title">添加账号</h3>
+      </div>
+      <div class="add-simple-form">
+        <div class="field">
+          <span>选择区服</span>
+          <div id="add-region-group" class="region-btn-group" role="radiogroup" aria-label="选择区服">
+            <button type="button" class="region-btn active" data-region="CN" aria-checked="true">国服</button>
+            <button type="button" class="region-btn" data-region="TW" aria-checked="false">亚服</button>
+            <button type="button" class="region-btn" data-region="KR" aria-checked="false">韩服</button>
+            <button type="button" class="region-btn" data-region="US" aria-checked="false">美服</button>
+            <button type="button" class="region-btn" data-region="EU" aria-checked="false">欧服</button>
+          </div>
+        </div>
+        <label class="field">
+          <span>备注（可选）</span>
+          <input type="text" id="add-note-input" maxlength="64" placeholder="例如：主号 / 亚服小号" />
+        </label>
+        <p id="add-wait-status" class="modal-desc hidden" style="margin:2px 0 0;">已启动战网，正在等待新账号登录…</p>
+      </div>
+      <div class="modal-actions" style="margin-top:16px;">
+        <button id="btn-add-modal-cancel" type="button" class="btn btn-ghost btn-sm">取消</button>
+        <button id="btn-cancel-wait" type="button" class="btn btn-danger btn-sm hidden">取消等待</button>
+        <button id="btn-wait-login" type="button" class="btn btn-primary btn-sm">启动战网</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ACCOUNT NOTE EDIT MODAL -->
+  <div id="note-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="note-modal-title">
+      <div class="modal-header">
+        <h3 id="note-modal-title" class="modal-title">编辑账号备注</h3>
+      </div>
+      <p id="note-modal-target" class="modal-desc" style="margin-bottom:10px;"></p>
+      <input type="text" id="note-modal-input" maxlength="64" placeholder="输入备注（留空可清空）" style="margin-bottom:16px;" />
+      <div class="modal-actions">
+        <button id="btn-note-modal-cancel" type="button" class="btn btn-ghost btn-sm">取消</button>
+        <button id="btn-note-modal-save" type="button" class="btn btn-primary btn-sm">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- UPDATE MODAL -->
+  <div id="update-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="update-modal-title">
+      <div class="modal-header">
+        <h3 id="update-modal-title" class="modal-title">发现新版本</h3>
+      </div>
+      <div id="update-modal-meta" class="mono-dim" style="margin-bottom:8px;">--</div>
+      <pre id="update-modal-notes" class="update-notes-box">暂无更新说明</pre>
+      <div id="update-progress-wrap" class="update-progress-wrap hidden">
+        <div class="wiz4-progress-track">
+          <div id="update-progress-bar" class="wiz4-progress-bar" style="width: 0%;"></div>
+        </div>
+        <div id="update-progress-text" class="mono-dim" style="margin-top:6px;">准备下载…</div>
+      </div>
+      <div class="modal-actions" style="margin-top:14px;">
+        <button id="btn-update-modal-close" type="button" class="btn btn-ghost btn-sm">稍后再说</button>
+        <button id="btn-update-modal-link" type="button" class="btn btn-secondary btn-sm">GitHub 页面</button>
+        <button id="btn-update-modal-apply" type="button" class="btn btn-primary btn-sm">下载并安全更新</button>
       </div>
     </div>
   </div>
@@ -666,9 +859,9 @@
         <span>Debug 控制台</span>
       </div>
       <div class="debug-console-actions">
-        <button id="btn-copy-log" class="btn btn-ghost btn-xs">复制</button>
-        <button id="btn-clear-log" class="btn btn-ghost btn-xs">清空</button>
-        <button id="btn-close-debug" class="btn btn-ghost btn-xs" title="关闭 Debug 模式">×</button>
+        <button id="btn-copy-log" type="button" class="btn btn-ghost btn-xs">复制</button>
+        <button id="btn-clear-log" type="button" class="btn btn-ghost btn-xs">清空</button>
+        <button id="btn-close-debug" type="button" class="btn btn-ghost btn-xs" title="关闭 Debug 模式">×</button>
       </div>
     </div>
     <div id="log-box" class="log-box"></div>

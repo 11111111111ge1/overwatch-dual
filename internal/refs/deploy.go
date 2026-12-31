@@ -15,93 +15,136 @@ import (
 	"overwatch-dual-gui/internal/winapi"
 )
 
-// PreflightReport summarizes environment readiness for deploying or running Dual-ReFS.
+// PreflightReport summarizes environment readiness for deploying or running Dual Overwatch via VHDX folder mount.
 type PreflightReport struct {
-	WindowsVersion     string       `json:"windowsVersion"`
-	DevDriveSupported  bool         `json:"devDriveSupported"`
-	VHDXExists         bool         `json:"vhdxExists"`
-	VHDXSizeBytes      int64        `json:"vhdxSizeBytes"`
-	DriveReady         bool         `json:"driveReady"`
-	DriveFileSystem    string       `json:"driveFileSystem"`
-	DriveLabel         string       `json:"driveLabel"`
-	DriveFreeBytes     uint64       `json:"driveFreeBytes"`
-	HostFreeBytes      uint64       `json:"hostFreeBytes"`
-	LauncherExists     bool         `json:"launcherExists"`
-	ProductDBOk        bool         `json:"productDBOk"`
-	CNSourceStatus     FolderStatus `json:"cnSourceStatus"`
-	GlobalSourceStatus FolderStatus `json:"globalSourceStatus"`
+	WindowsVersion       string       `json:"windowsVersion"`
+	DevDriveSupported    bool         `json:"devDriveSupported"`
+	DiffVHDXSupported    bool         `json:"diffVHDXSupported"`
+	StorageModePref      string       `json:"storageModePref"`
+	DetectedStorageMode  string       `json:"detectedStorageMode"`
+	EffectiveStorageMode string       `json:"effectiveStorageMode"`
+	VHDXExists           bool         `json:"vhdxExists"`
+	VHDXSizeBytes        int64        `json:"vhdxSizeBytes"`
+	DiffVHDX             DiffVHDXInfo `json:"diffVHDX"`
+	MountDir             string       `json:"mountDir"`
+	MountHostFS          string       `json:"mountHostFS"`
+	MountHostIsNTFS      bool         `json:"mountHostIsNTFS"`
+	MountReady           bool         `json:"mountReady"`
+	MountFileSystem      string       `json:"mountFileSystem"`
+	MountLabel           string       `json:"mountLabel"`
+	MountFreeBytes       uint64       `json:"mountFreeBytes"`
+	HostFreeBytes        uint64       `json:"hostFreeBytes"`
+	LauncherExists       bool         `json:"launcherExists"`
+	ProductDBExists      bool         `json:"productDBExists"`
+	ProductDBOk          bool         `json:"productDBOk"`
+	CNSourceStatus       FolderStatus `json:"cnSourceStatus"`
+	GlobalSourceStatus   FolderStatus `json:"globalSourceStatus"`
 }
 
-// RunPreflight inspects Windows Dev Drive support, VHDX, sources, launcher, and disk space.
+// RunPreflight inspects Windows Dev Drive support, Differencing VHDX readiness, NTFS folder mount host, sources, launcher, and disk space.
 func RunPreflight(cfg config.Config) PreflightReport {
-	rep := PreflightReport{}
-	out, _, err := runHiddenCommandFn(
-		"powershell.exe", "-NoProfile", "-Command",
-		`$v=[System.Environment]::OSVersion.Version.ToString(); $dd=(Get-Command Format-Volume).Parameters.ContainsKey('DevDrive'); Write-Output "$v|$dd"`,
-	)
-	if err == nil {
-		parts := strings.Split(strings.TrimSpace(out), "|")
-		if len(parts) >= 1 {
-			rep.WindowsVersion = strings.TrimSpace(parts[0])
-		}
-		if len(parts) >= 2 {
-			rep.DevDriveSupported = strings.EqualFold(strings.TrimSpace(parts[1]), "true")
-		}
+	mountDir := cfg.EffectiveMountDir()
+	winVer, devDriveSupported := CheckWindowsDevDrive()
+	diffInfo := GetDiffVHDXInfo(cfg)
+	detectedMode := DetectedStorageMode(cfg)
+	effectiveMode := ResolveStorageMode(cfg, devDriveSupported)
+
+	rep := PreflightReport{
+		WindowsVersion:       winVer,
+		DevDriveSupported:    devDriveSupported,
+		DiffVHDXSupported:    true,
+		StorageModePref:      cfg.EffectiveStorageModePref(),
+		DetectedStorageMode:  detectedMode,
+		EffectiveStorageMode: effectiveMode,
+		DiffVHDX:             diffInfo,
+		MountDir:             mountDir,
 	}
 
-	if fi, err := os.Stat(cfg.VHDXPath()); err == nil && !fi.IsDir() {
+	if detectedMode == config.StorageModeDiff {
+		rep.VHDXExists = diffInfo.BaseExists || diffInfo.CNExists || diffInfo.GlobalExists
+		rep.VHDXSizeBytes = diffInfo.TotalSizeBytes
+	} else if fi, err := os.Stat(cfg.VHDXPath()); err == nil && !fi.IsDir() {
 		rep.VHDXExists = true
 		rep.VHDXSizeBytes = fi.Size()
 	}
 
-	vol := getVolumeInfoFn(cfg.DriveRoot())
-	rep.DriveReady = vol.Ready
-	rep.DriveFileSystem = vol.FileSystem
-	rep.DriveLabel = vol.VolumeLabel
-	rep.DriveFreeBytes = vol.FreeBytes
+	vol := getVolumeInfoFn(cfg.MountRoot())
+	rep.MountReady = vol.Ready
+	rep.MountFileSystem = vol.FileSystem
+	rep.MountLabel = vol.VolumeLabel
+	rep.MountFreeBytes = vol.FreeBytes
 
-	if len(cfg.RuntimeDir) >= 3 {
-		hostVol := getVolumeInfoFn(cfg.RuntimeDir[:3])
+	if mountDir != "" {
+		mountHostVol := getHostVolumeInfoFn(filepath.Dir(mountDir))
+		rep.MountHostFS = mountHostVol.FileSystem
+		rep.MountHostIsNTFS = mountHostVol.Ready && strings.EqualFold(mountHostVol.FileSystem, "NTFS")
+	}
+
+	if strings.TrimSpace(cfg.RuntimeDir) != "" {
+		hostVol := getHostVolumeInfoFn(cfg.RuntimeDir)
 		rep.HostFreeBytes = hostVol.FreeBytes
 	}
 
 	if fi, err := os.Stat(cfg.Launcher); err == nil && !fi.IsDir() {
 		rep.LauncherExists = true
 	}
-	rep.ProductDBOk = CheckProductDB(activeDirFn(cfg)).Registered
+	pdb := CheckProductDB(activeDirFn(cfg))
+	rep.ProductDBExists = pdb.Exists
+	rep.ProductDBOk = pdb.Registered
 	rep.CNSourceStatus = ReadBuildInfo(cfg.CNSource)
 	rep.GlobalSourceStatus = ReadBuildInfo(cfg.GlobalSource)
 	return rep
 }
 
-// MountVHDX mounts an existing ReFS VHDX via elevated PowerShell (UAC RunAs).
+// MountVHDX mounts an existing ReFS or Differencing VHDX into the configured NTFS folder mount point (no drive letter) via UAC RunAs.
 func MountVHDX(cfg config.Config, logFn func(string)) error {
+	if DetectedStorageMode(cfg) == config.StorageModeDiff {
+		return MountDiffVHDX(cfg, "", logFn)
+	}
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
 	vhdx := cfg.VHDXPath()
 	if _, err := os.Stat(vhdx); err != nil {
 		return fmt.Errorf("未找到虚拟磁盘文件：%s", vhdx)
 	}
+	mountDir := cfg.EffectiveMountDir()
+	hostVol := getHostVolumeInfoFn(filepath.Dir(mountDir))
+	if !hostVol.Ready || !strings.EqualFold(hostVol.FileSystem, "NTFS") {
+		return fmt.Errorf("挂载文件夹 %s 所在的宿主机分区必须为 NTFS（当前：%s）", mountDir, hostVol.FileSystem)
+	}
+
+	dpFile := filepath.Join(os.TempDir(), fmt.Sprintf("ow-mount-dp-%d.txt", time.Now().UnixNano()))
 	script := fmt.Sprintf(`$ErrorActionPreference='Stop'
+%s
 $vhd='%s'
-$letter='%s'
+$mountDir='%s'
 $label='%s'
+$dpFile='%s'
 $capacity=[long]%d * 1GB
+$normMount=$mountDir.TrimEnd('\')
 if(!(Test-Path -LiteralPath $vhd -PathType Leaf)){throw 'Existing VHDX not found'}
-$img=Get-DiskImage -ImagePath $vhd
-$occupied=Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue
-if($occupied -and !$img.Attached){throw 'Drive letter occupied by another volume'}
-if(!$img.Attached){$img=Mount-DiskImage -ImagePath $vhd -StorageType VHDX -NoDriveLetter -PassThru}
-$disks=@($img|Get-Disk)
-if($disks.Count -ne 1){throw 'Wrong disk association'}
-$d=$disks[0]
-if($d.IsBoot -or $d.IsSystem -or $d.Size -ne $capacity -or $d.BusType -notin @('File Backed Virtual','Virtual')){throw 'Unexpected VHD disk'}
+$d=Attach-OverwatchVHDX -VhdPath $vhd -ExpectedFS 'ReFS' -ExpectedLabel $label -ExpectedCapacity $capacity -DiskPartScript $dpFile
 $parts=@(Get-Partition -DiskNumber $d.Number|Where-Object{$vol=$_|Get-Volume -ErrorAction SilentlyContinue;$vol.FileSystem -eq 'ReFS' -and $vol.FileSystemLabel -eq $label})
 if($parts.Count -ne 1){throw 'Expected ReFS partition not found'}
-if($parts[0].DriveLetter -ne $letter){
-  if(Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue){throw 'Drive letter occupied'}
-  Set-Partition -InputObject $parts[0] -NewDriveLetter $letter
+$part=$parts[0]
+if($part.DriveLetter){
+  Remove-PartitionAccessPath -InputObject $part -AccessPath ($part.DriveLetter + ':\')
+  $part=Get-Partition -DiskNumber $d.Number -PartitionNumber $part.PartitionNumber
+}
+$hasMount=$false
+foreach($ap in @($part.AccessPaths)){
+  if($ap -and $ap.TrimEnd('\').Equals($normMount,[StringComparison]::OrdinalIgnoreCase)){
+    $hasMount=$true
+    break
+  }
+}
+if(!$hasMount){
+  Clear-DanglingMountPoint -MountDir $normMount
+  Add-PartitionAccessPath -InputObject $part -AccessPath $normMount
 }
 exit 0
-`, escapePS(vhdx), escapePS(cfg.DriveLetter), escapePS(cfg.VolumeLabel), cfg.CapacityGiB)
+`, psMountHelpers, escapePS(vhdx), escapePS(mountDir), escapePS(cfg.VolumeLabel), escapePS(dpFile), cfg.CapacityGiB)
 
 	tmpScript := filepath.Join(os.TempDir(), fmt.Sprintf("ow-mount-%d.ps1", time.Now().UnixNano()))
 	if err := os.WriteFile(tmpScript, []byte(script), 0o600); err != nil {
@@ -109,54 +152,60 @@ exit 0
 	}
 	defer os.Remove(tmpScript)
 
-	logFn("等待 Windows UAC 确认挂载 ReFS 虚拟磁盘…")
-	code, err := winapi.RunElevatedPowerShell(tmpScript, nil, true)
+	logFn("等待 Windows UAC 确认挂载 ReFS VHDX 文件夹…")
+	code, err := runElevatedPowerShellFn(tmpScript, nil, true)
 	if err != nil {
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("挂载 ReFS 虚拟磁盘失败（退出码 %d）", code)
+		return fmt.Errorf("挂载 ReFS VHDX 文件夹失败（退出码 %d）", code)
 	}
 	if _, err := AssertReFSVolume(cfg); err != nil {
 		return err
 	}
-	logFn(fmt.Sprintf("已成功挂载 ReFS 虚拟盘：%s（%s）", cfg.DriveRoot(), cfg.VolumeLabel))
+	logFn(fmt.Sprintf("已成功挂载 ReFS VHDX 文件夹：%s（%s）", mountDir, cfg.VolumeLabel))
 	return nil
 }
 
-// CreateVHDX creates a brand-new expandable ReFS Dev Drive VHDX via UAC RunAs (never touches physical disks).
+// CreateVHDX creates a brand-new VHDX and mounts it to an empty NTFS folder (no drive letter).
+// In "auto" mode, it uses ReFS Dev Drive VHDX when supported, and automatically falls back to
+// Differencing VHDX (NTFS) if the OS lacks Dev Drive support or if ReFS creation fails.
 func CreateVHDX(cfg config.Config, logFn func(string)) error {
-	if err := cfg.Validate(); err != nil {
+	if err := validateNewVHDXPrechecks(cfg); err != nil {
 		return err
 	}
-	vhdx := cfg.VHDXPath()
-	for _, r := range vhdx {
-		if r < 0x20 || r > 0x7E {
-			return fmt.Errorf("DiskPart 要求 VHDX 路径必须为纯 ASCII 字符：%s", vhdx)
+
+	pref := cfg.EffectiveStorageModePref()
+	if pref == config.StorageModeDiff {
+		return createDiffBaseVHDX(cfg, logFn)
+	}
+	if pref == config.StorageModeAuto {
+		_, devDriveSupported := CheckWindowsDevDrive()
+		if !devDriveSupported {
+			logFn("当前 Windows 不支持 ReFS Dev Drive，自动切换为差分 VHDX（NTFS）模式（兼容 Win10/11）…")
+			return createDiffBaseVHDX(cfg, logFn)
 		}
+		return createReFSWithAutoFallback(cfg, logFn)
 	}
-	if _, err := os.Stat(vhdx); err == nil {
-		return fmt.Errorf("VHDX 已存在，拒绝覆盖：%s", vhdx)
-	}
-	if winapi.GetVolumeInfo(cfg.DriveRoot()).Ready {
-		return fmt.Errorf("盘符 %s 已被占用，请更换空闲盘符", cfg.DriveRoot())
-	}
-	if err := os.MkdirAll(cfg.RuntimeDir, 0o755); err != nil {
-		return err
-	}
+
+	// Explicit StorageModeReFS: strictly create ReFS Dev Drive VHDX without silent fallback
+	vhdx := cfg.VHDXPath()
+	mountDir := cfg.EffectiveMountDir()
 	dpFile := filepath.Join(cfg.RuntimeDir, "create-vhd-diskpart.txt")
-	if _, err := os.Stat(dpFile); err == nil {
-		return fmt.Errorf("检测到上次创建的临时文件 %s，请先核实再重试", dpFile)
-	}
 
 	script := fmt.Sprintf(`$ErrorActionPreference='Stop'
 $vhd='%s'
 $dp='%s'
-$letter='%s'
+$mountDir='%s'
 $label='%s'
 $capacity=[long]%d * 1GB
+$normMount=$mountDir.TrimEnd('\')
 if(Test-Path -LiteralPath $vhd){throw 'VHD already exists'}
 if(!(Get-Command Format-Volume).Parameters.ContainsKey('DevDrive')){throw 'Windows lacks DevDrive support'}
+if(!(Test-Path -LiteralPath $normMount -PathType Container)){New-Item -ItemType Directory -Path $normMount -Force | Out-Null}
+$mItem=Get-Item -LiteralPath $normMount -Force
+if($mItem.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Mount folder is already a reparse point'}
+if(@(Get-ChildItem -LiteralPath $normMount -Force).Count -gt 0){throw 'Mount folder must be empty'}
 @(("create vdisk file=" + '"' + $vhd + '"' + " maximum=$($capacity/1MB) type=expandable"),'exit') | Set-Content -LiteralPath $dp -Encoding ASCII
 & (Join-Path $env:WINDIR 'System32\diskpart.exe') /s $dp
 if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $vhd)){throw 'VHD creation failed'}
@@ -168,10 +217,16 @@ if($d.IsBoot -or $d.IsSystem -or $d.PartitionStyle -ne 'RAW' -or $d.Size -ne $ca
 Initialize-Disk -InputObject $d -PartitionStyle GPT -Confirm:$false
 $d=Get-DiskImage -ImagePath $vhd | Get-Disk
 if($d.IsBoot -or $d.IsSystem -or $d.PartitionStyle -ne 'GPT' -or $d.Size -ne $capacity){throw 'Disk mismatch after init'}
-$part=New-Partition -DiskNumber $d.Number -UseMaximumSize -DriveLetter $letter
+$part=New-Partition -DiskNumber $d.Number -UseMaximumSize
 Format-Volume -Partition $part -FileSystem ReFS -NewFileSystemLabel $label -AllocationUnitSize 4096 -DevDrive -Confirm:$false | Out-Null
+$part=Get-Partition -DiskNumber $d.Number -PartitionNumber $part.PartitionNumber
+if($part.DriveLetter){
+  Remove-PartitionAccessPath -InputObject $part -AccessPath ($part.DriveLetter + ':\')
+  $part=Get-Partition -DiskNumber $d.Number -PartitionNumber $part.PartitionNumber
+}
+Add-PartitionAccessPath -InputObject $part -AccessPath $normMount
 exit 0
-`, escapePS(vhdx), escapePS(dpFile), escapePS(cfg.DriveLetter), escapePS(cfg.VolumeLabel), cfg.CapacityGiB)
+`, escapePS(vhdx), escapePS(dpFile), escapePS(mountDir), escapePS(cfg.VolumeLabel), cfg.CapacityGiB)
 
 	tmpScript := filepath.Join(os.TempDir(), fmt.Sprintf("ow-create-%d.ps1", time.Now().UnixNano()))
 	if err := os.WriteFile(tmpScript, []byte(script), 0o600); err != nil {
@@ -179,30 +234,49 @@ exit 0
 	}
 	defer os.Remove(tmpScript)
 
-	logFn("等待 Windows UAC 确认新建并格式化 ReFS Dev Drive 虚拟磁盘…")
-	code, err := winapi.RunElevatedPowerShell(tmpScript, nil, false)
+	logFn("等待 Windows UAC 确认新建 ReFS Dev Drive VHDX 并挂载到文件夹…")
+	code, err := runElevatedPowerShellFn(tmpScript, nil, false)
 	if err != nil {
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("创建 ReFS 虚拟磁盘失败（退出码 %d）", code)
+		return fmt.Errorf("创建 ReFS VHDX 文件夹失败（退出码 %d）", code)
 	}
 	if _, err := AssertReFSVolume(cfg); err != nil {
 		return err
 	}
-	logFn(fmt.Sprintf("已新建并挂载 ReFS 虚拟盘 %s（%d GiB 动态 VHDX）", cfg.DriveRoot(), cfg.CapacityGiB))
+	logFn(fmt.Sprintf("已新建并挂载 ReFS VHDX 文件夹：%s（%d GiB 动态 VHDX，无盘符）", mountDir, cfg.CapacityGiB))
 	return nil
 }
 
 // TestBlockClone runs the 64 MiB random-file ReFS CoW block-cloning + write-isolation self-test.
+// In Differencing VHDX mode, it verifies NTFS mount writability and diskpart availability instead.
+// In "auto" mode on an unmigrated ReFS VHDX, if block cloning fails to save space, it automatically falls back to Differencing VHDX.
 func TestBlockClone(cfg config.Config, logFn func(string)) (string, error) {
+	if DetectedStorageMode(cfg) == config.StorageModeDiff {
+		if _, err := AssertDiffVolume(cfg); err != nil {
+			return "", err
+		}
+		if err := waitUntilIdleFn(false, 2*time.Second, logFn); err != nil {
+			return "", err
+		}
+		probe := filepath.Join(cfg.EffectiveMountDir(), fmt.Sprintf("diff-probe-%d.tmp", time.Now().UnixNano()))
+		if err := os.WriteFile(probe, []byte("ok"), 0o600); err != nil {
+			return "", fmt.Errorf("差分 VHDX 挂载目录不可写：%w", err)
+		}
+		_ = os.Remove(probe)
+		summary := "当前为差分 VHDX 模式（NTFS），通过父子虚拟磁盘块共享节省空间（无需 ReFS 块克隆自检）；挂载目录读写正常，可直接执行双服迁移"
+		logFn(summary)
+		return summary, nil
+	}
+
 	if _, err := AssertReFSVolume(cfg); err != nil {
 		return "", err
 	}
-	if err := winapi.WaitUntilIdle(false, 2*time.Second, logFn); err != nil {
+	if err := waitUntilIdleFn(false, 2*time.Second, logFn); err != nil {
 		return "", err
 	}
-	testDir := filepath.Join(cfg.DriveRoot(), fmt.Sprintf("block-clone-test-%d", time.Now().UnixNano()))
+	testDir := filepath.Join(cfg.EffectiveMountDir(), fmt.Sprintf("block-clone-test-%d", time.Now().UnixNano()))
 	dirA := filepath.Join(testDir, "a")
 	dirB := filepath.Join(testDir, "b")
 	if err := os.MkdirAll(dirA, 0o755); err != nil {
@@ -219,7 +293,7 @@ func TestBlockClone(cfg config.Config, logFn func(string)) (string, error) {
 	srcFile := filepath.Join(dirA, "test.bin")
 	dstFile := filepath.Join(dirB, "test.bin")
 
-	logFn("正在 ReFS 卷上生成 64 MiB 随机测试文件…")
+	logFn("正在 ReFS 挂载文件夹内生成 64 MiB 随机测试文件…")
 	f, err := os.Create(srcFile)
 	if err != nil {
 		return "", err
@@ -241,14 +315,14 @@ func TestBlockClone(cfg config.Config, logFn func(string)) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	beforeFree := winapi.GetVolumeInfo(cfg.DriveRoot()).FreeBytes
+	beforeFree := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
 
 	logFn("正在执行同卷 robocopy 块克隆复制…")
-	_, exitCode, err := winapi.RunHiddenCommand("robocopy.exe", dirA, dirB, "/E", "/COPY:DAT", "/DCOPY:DAT", "/R:0", "/W:0", "/XJ", "/NP")
+	_, exitCode, err := runHiddenCommandFn("robocopy.exe", dirA, dirB, "/E", "/COPY:DAT", "/DCOPY:DAT", "/R:0", "/W:0", "/XJ", "/NP")
 	if err != nil || exitCode >= 8 {
 		return "", fmt.Errorf("robocopy 复制失败（exit=%d err=%v）", exitCode, err)
 	}
-	afterFree := winapi.GetVolumeInfo(cfg.DriveRoot()).FreeBytes
+	afterFree := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
 	var delta int64
 	if beforeFree >= afterFree {
 		delta = int64(beforeFree - afterFree)
@@ -281,34 +355,57 @@ func TestBlockClone(cfg config.Config, logFn func(string)) (string, error) {
 	summary := fmt.Sprintf("64 MiB 随机文件同卷克隆物理增量 = %d 字节（%.2f MiB），写时复制隔离通过", delta, float64(delta)/(1024*1024))
 	logFn(summary)
 	if delta < 0 || delta > 4*1024*1024 {
+		// In auto mode with no migrated game directories yet, automatically fall back to Differencing VHDX
+		if cfg.EffectiveStorageModePref() == config.StorageModeAuto {
+			hasGameDirs := false
+			for _, p := range []string{activeDirFn(cfg), cnDirFn(cfg), globalDirFn(cfg)} {
+				if _, statErr := os.Stat(p); statErr == nil {
+					hasGameDirs = true
+					break
+				}
+			}
+			if !hasGameDirs {
+				// Clean up testDir before dismounting ReFS VHDX
+				_ = os.RemoveAll(testDir)
+				logFn(fmt.Sprintf("未检测到可靠的 ReFS 块克隆空间节省（增量 %d 字节），正在自动切换为差分 VHDX（NTFS）模式…", delta))
+				if fbErr := fallbackReFSToDiffVHDX(cfg, logFn); fbErr != nil {
+					return summary, fmt.Errorf("未检测到可靠的块克隆空间节省（增量 %d 字节），且自动降级差分 VHDX 失败：%w", delta, fbErr)
+				}
+				fbSummary := fmt.Sprintf("ReFS 块克隆未节省空间（增量 %.2f MiB），已自动切换为差分 VHDX（NTFS）模式并挂载基线盘，可直接继续迁移", float64(delta)/(1024*1024))
+				return fbSummary, nil
+			}
+		}
 		return summary, fmt.Errorf("未检测到可靠的块克隆空间节省（增量 %d 字节），停止迁移", delta)
 	}
 	return summary, nil
 }
 
-// MigrateDualVersions executes full CN copy -> ReFS clone -> Global overlay -> SHA256 verify & repair.
+// MigrateDualVersions executes dual-version migration for either ReFS VHDX or Differencing VHDX.
 func MigrateDualVersions(cfg config.Config, logFn func(string)) error {
+	if DetectedStorageMode(cfg) == config.StorageModeDiff {
+		return MigrateDualVersionsDiff(cfg, logFn)
+	}
 	if _, err := AssertReFSVolume(cfg); err != nil {
 		return err
 	}
-	if err := winapi.WaitUntilIdle(false, 2*time.Second, logFn); err != nil {
+	if err := waitUntilIdleFn(false, 2*time.Second, logFn); err != nil {
 		return err
 	}
 	for _, p := range []string{cfg.ActiveDir(), cfg.CNDir(), cfg.GlobalDir()} {
 		if _, err := os.Stat(p); err == nil {
-			return fmt.Errorf("目标 ReFS 卷已存在游戏目录 %s，拒绝覆盖已有部署", p)
+			return fmt.Errorf("目标 ReFS 挂载文件夹内已存在游戏目录 %s，拒绝覆盖已有部署", p)
 		}
 	}
 	cnSt := ReadBuildInfo(cfg.CNSource)
 	glSt := ReadBuildInfo(cfg.GlobalSource)
-	if !cnSt.Exists || cnSt.Error != "" || cnSt.Branch != cfg.CNBranch {
-		return fmt.Errorf("国服源目录校验失败：%s（期望分支 %s，实际 %s %s）", cfg.CNSource, cfg.CNBranch, cnSt.Branch, cnSt.Error)
-	}
-	if !glSt.Exists || glSt.Error != "" || glSt.Branch != cfg.GlobalBranch {
-		return fmt.Errorf("国际服源目录校验失败：%s（期望分支 %s，实际 %s %s）", cfg.GlobalSource, cfg.GlobalBranch, glSt.Branch, glSt.Error)
+	cnOk := cnSt.Exists && cnSt.Error == "" && cnSt.Branch == cfg.CNBranch
+	glOk := glSt.Exists && glSt.Error == "" && glSt.Branch == cfg.GlobalBranch
+	if !cnOk && !glOk {
+		return fmt.Errorf("未检测到有效的国服或国际服源目录（至少需提供一份）：国服=%s (%s %s)，国际服=%s (%s %s)",
+			cfg.CNSource, cnSt.Branch, cnSt.Error, cfg.GlobalSource, glSt.Branch, glSt.Error)
 	}
 
-	beforeFree := winapi.GetVolumeInfo(cfg.DriveRoot()).FreeBytes
+	beforeFree := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
 	if err := os.MkdirAll(cfg.CNDir(), 0o755); err != nil {
 		return err
 	}
@@ -316,22 +413,94 @@ func MigrateDualVersions(cfg config.Config, logFn func(string)) error {
 		return err
 	}
 
-	logFn("步骤 1/4：复制国服源目录到 ReFS (Overwatch-CN)…")
-	if _, code, err := winapi.RunHiddenCommand("robocopy.exe", cfg.CNSource, cfg.CNDir(), "/E", "/COPY:DAT", "/DCOPY:DAT", "/R:1", "/W:2", "/XJ", "/NP", "/NFL", "/NDL", "/NJH", "/NJS"); err != nil || code >= 8 {
+	// Single-source seed mode: copy the available version, block-clone the sibling placeholder,
+	// and mark the sibling as pending its first Battle.net incremental update.
+	if cnOk && !glOk {
+		logFn("未检测到国际服源目录，将以国服作为单源基线迁移，并为国际服预先块克隆共享占位…")
+		logFn("步骤 1/3：复制国服源目录到 ReFS 文件夹 (Overwatch-CN)…")
+		if _, code, err := runHiddenCommandFn("robocopy.exe", cfg.CNSource, cfg.CNDir(), "/E", "/COPY:DAT", "/DCOPY:DAT", "/R:1", "/W:2", "/XJ", "/NP", "/NFL", "/NDL", "/NJH", "/NJS"); err != nil || code >= 8 {
+			return fmt.Errorf("复制国服失败 (exit=%d): %v", code, err)
+		}
+		afterCN := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
+
+		logFn("步骤 2/3：在 ReFS 挂载文件夹内块克隆 Overwatch-CN -> Overwatch-Global（共享占位，几乎零额外空间）…")
+		if _, code, err := runHiddenCommandFn("robocopy.exe", cfg.CNDir(), cfg.GlobalDir(), "/E", "/COPY:DAT", "/DCOPY:DAT", "/R:1", "/W:2", "/XJ", "/NP", "/NFL", "/NDL", "/NJH", "/NJS"); err != nil || code >= 8 {
+			return fmt.Errorf("ReFS 块克隆失败 (exit=%d): %v", code, err)
+		}
+		afterClone := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
+		cloneDelta := int64(afterCN - afterClone)
+		logFn(fmt.Sprintf("初始块克隆物理增量：%.3f GiB（%d 字节）", float64(cloneDelta)/(1024*1024*1024), cloneDelta))
+
+		logFn("步骤 3/3：执行国服全文件 SHA256 校验与定点修复…")
+		if err := verifyAndRepairTree(cfg.CNSource, cfg.CNDir(), logFn); err != nil {
+			return err
+		}
+		if err := writePendingInitState(cfg, PendingInitState{
+			PendingGlobal: true,
+			SeedVersion:   "CN",
+		}); err != nil {
+			return fmt.Errorf("写入待初始化状态失败: %w", err)
+		}
+		if err := os.Rename(cfg.CNDir(), cfg.ActiveDir()); err != nil {
+			return fmt.Errorf("激活国服活动目录失败: %w", err)
+		}
+		afterAll := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
+		totalGiB := float64(beforeFree-afterAll) / (1024 * 1024 * 1024)
+		logFn(fmt.Sprintf("单源 ReFS 迁移完成！ReFS 总物理占用增量：%.3f GiB（后续首次登录国际服账号时将自动切到共享克隆目录并由战网增量更新）", totalGiB))
+		return nil
+	}
+
+	if !cnOk && glOk {
+		logFn("未检测到国服源目录，将以国际服作为单源基线迁移，并为国服预先块克隆共享占位…")
+		logFn("步骤 1/3：复制国际服源目录到 ReFS 文件夹 (Overwatch-Global)…")
+		if _, code, err := runHiddenCommandFn("robocopy.exe", cfg.GlobalSource, cfg.GlobalDir(), "/E", "/COPY:DAT", "/DCOPY:DAT", "/R:1", "/W:2", "/XJ", "/NP", "/NFL", "/NDL", "/NJH", "/NJS"); err != nil || code >= 8 {
+			return fmt.Errorf("复制国际服失败 (exit=%d): %v", code, err)
+		}
+		afterGL := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
+
+		logFn("步骤 2/3：在 ReFS 挂载文件夹内块克隆 Overwatch-Global -> Overwatch-CN（共享占位，几乎零额外空间）…")
+		if _, code, err := runHiddenCommandFn("robocopy.exe", cfg.GlobalDir(), cfg.CNDir(), "/E", "/COPY:DAT", "/DCOPY:DAT", "/R:1", "/W:2", "/XJ", "/NP", "/NFL", "/NDL", "/NJH", "/NJS"); err != nil || code >= 8 {
+			return fmt.Errorf("ReFS 块克隆失败 (exit=%d): %v", code, err)
+		}
+		afterClone := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
+		cloneDelta := int64(afterGL - afterClone)
+		logFn(fmt.Sprintf("初始块克隆物理增量：%.3f GiB（%d 字节）", float64(cloneDelta)/(1024*1024*1024), cloneDelta))
+
+		logFn("步骤 3/3：执行国际服全文件 SHA256 校验与定点修复…")
+		if err := verifyAndRepairTree(cfg.GlobalSource, cfg.GlobalDir(), logFn); err != nil {
+			return err
+		}
+		if err := writePendingInitState(cfg, PendingInitState{
+			PendingCN:   true,
+			SeedVersion: "Global",
+		}); err != nil {
+			return fmt.Errorf("写入待初始化状态失败: %w", err)
+		}
+		if err := os.Rename(cfg.GlobalDir(), cfg.ActiveDir()); err != nil {
+			return fmt.Errorf("激活国际服活动目录失败: %w", err)
+		}
+		afterAll := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
+		totalGiB := float64(beforeFree-afterAll) / (1024 * 1024 * 1024)
+		logFn(fmt.Sprintf("单源 ReFS 迁移完成！ReFS 总物理占用增量：%.3f GiB（后续首次登录国服账号时将自动切到共享克隆目录并由战网增量更新）", totalGiB))
+		return nil
+	}
+
+	logFn("步骤 1/4：复制国服源目录到 ReFS 文件夹 (Overwatch-CN)…")
+	if _, code, err := runHiddenCommandFn("robocopy.exe", cfg.CNSource, cfg.CNDir(), "/E", "/COPY:DAT", "/DCOPY:DAT", "/R:1", "/W:2", "/XJ", "/NP", "/NFL", "/NDL", "/NJH", "/NJS"); err != nil || code >= 8 {
 		return fmt.Errorf("复制国服失败 (exit=%d): %v", code, err)
 	}
-	afterCN := winapi.GetVolumeInfo(cfg.DriveRoot()).FreeBytes
+	afterCN := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
 
-	logFn("步骤 2/4：在 ReFS 卷内块克隆 Overwatch-CN -> Overwatch-Global…")
-	if _, code, err := winapi.RunHiddenCommand("robocopy.exe", cfg.CNDir(), cfg.GlobalDir(), "/E", "/COPY:DAT", "/DCOPY:DAT", "/R:1", "/W:2", "/XJ", "/NP", "/NFL", "/NDL", "/NJH", "/NJS"); err != nil || code >= 8 {
+	logFn("步骤 2/4：在 ReFS 挂载文件夹内块克隆 Overwatch-CN -> Overwatch-Global…")
+	if _, code, err := runHiddenCommandFn("robocopy.exe", cfg.CNDir(), cfg.GlobalDir(), "/E", "/COPY:DAT", "/DCOPY:DAT", "/R:1", "/W:2", "/XJ", "/NP", "/NFL", "/NDL", "/NJH", "/NJS"); err != nil || code >= 8 {
 		return fmt.Errorf("ReFS 块克隆失败 (exit=%d): %v", code, err)
 	}
-	afterClone := winapi.GetVolumeInfo(cfg.DriveRoot()).FreeBytes
+	afterClone := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
 	cloneDelta := int64(afterCN - afterClone)
 	logFn(fmt.Sprintf("初始块克隆物理增量：%.3f GiB（%d 字节）", float64(cloneDelta)/(1024*1024*1024), cloneDelta))
 
 	logFn("步骤 3/4：仅向新克隆的 Overwatch-Global 覆盖国际服差异文件…")
-	if _, code, err := winapi.RunHiddenCommand("robocopy.exe", cfg.GlobalSource, cfg.GlobalDir(), "/MIR", "/COPY:DAT", "/DCOPY:DAT", "/R:1", "/W:2", "/XJ", "/NP", "/NFL", "/NDL", "/NJH", "/NJS"); err != nil || code >= 8 {
+	if _, code, err := runHiddenCommandFn("robocopy.exe", cfg.GlobalSource, cfg.GlobalDir(), "/MIR", "/COPY:DAT", "/DCOPY:DAT", "/R:1", "/W:2", "/XJ", "/NP", "/NFL", "/NDL", "/NJH", "/NJS"); err != nil || code >= 8 {
 		return fmt.Errorf("覆盖国际服差异失败 (exit=%d): %v", code, err)
 	}
 
@@ -342,31 +511,85 @@ func MigrateDualVersions(cfg config.Config, logFn func(string)) error {
 	if err := verifyAndRepairTree(cfg.GlobalSource, cfg.GlobalDir(), logFn); err != nil {
 		return err
 	}
+	if err := os.Rename(cfg.CNDir(), cfg.ActiveDir()); err != nil {
+		return fmt.Errorf("激活国服活动目录失败: %w", err)
+	}
 
-	afterAll := winapi.GetVolumeInfo(cfg.DriveRoot()).FreeBytes
+	afterAll := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
 	totalGiB := float64(beforeFree-afterAll) / (1024 * 1024 * 1024)
 	logFn(fmt.Sprintf("双服迁移与 SHA256 全量校验完成！ReFS 总物理占用增量：%.3f GiB", totalGiB))
+	_, _ = EnsureExeInRuntimeDir(cfg, logFn)
 	return nil
 }
 
-// CreateDesktopShortcuts creates two desktop shortcuts pointing directly to this GUI EXE with --switch CN / Global.
-func CreateDesktopShortcuts(cfg config.Config, logFn func(string)) error {
+// EnsureExeInRuntimeDir copies the running executable into cfg.RuntimeDir (option A: safe copy, no self-delete).
+// Returns the path to use when creating shortcuts. If already inside RuntimeDir or copy fails, falls back gracefully.
+func EnsureExeInRuntimeDir(cfg config.Config, logFn func(string)) (string, error) {
 	exePath, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	exePath, _ = filepath.Abs(exePath)
+	rtDir := strings.TrimSpace(cfg.RuntimeDir)
+	if rtDir == "" {
+		return exePath, nil
+	}
+	rtDir, _ = filepath.Abs(rtDir)
+	if strings.EqualFold(filepath.Clean(filepath.Dir(exePath)), filepath.Clean(rtDir)) {
+		return exePath, nil
+	}
+	if err := os.MkdirAll(rtDir, 0o755); err != nil {
+		if logFn != nil {
+			logFn(fmt.Sprintf("提示：无法创建运行目录 %s（将使用当前程序路径）：%v", rtDir, err))
+		}
+		return exePath, nil
+	}
+	targetExe := filepath.Join(rtDir, filepath.Base(exePath))
+	tmpExe := targetExe + ".tmp"
+	if err := copyFile(exePath, tmpExe); err != nil {
+		_ = os.Remove(tmpExe)
+		if logFn != nil {
+			logFn(fmt.Sprintf("提示：未能复制程序到安装目录（将使用当前路径创建快捷方式）：%v", err))
+		}
+		return exePath, nil
+	}
+	if err := winapi.ReplaceFileAtomic(tmpExe, targetExe); err != nil {
+		_ = os.Remove(tmpExe)
+		if logFn != nil {
+			logFn(fmt.Sprintf("提示：未能更新安装目录中的程序副本（将使用当前路径）：%v", err))
+		}
+		return exePath, nil
+	}
+	if logFn != nil {
+		logFn(fmt.Sprintf("已将程序复制到安装目录：%s（原位置文件已保留，可自行删除）", targetExe))
+	}
+	return targetExe, nil
+}
+
+// CreateDesktopShortcuts creates two desktop shortcuts pointing to the runtime-dir copy of this GUI EXE with --switch CN / Global.
+func CreateDesktopShortcuts(cfg config.Config, logFn func(string)) error {
+	exePath, err := EnsureExeInRuntimeDir(cfg, logFn)
 	if err != nil {
 		return err
 	}
-	exePath, _ = filepath.Abs(exePath)
 	desktop := filepath.Join(os.Getenv("USERPROFILE"), "Desktop")
 	iconLoc := cfg.Launcher + ",0"
 	if _, err := os.Stat(cfg.Launcher); err != nil {
 		iconLoc = exePath + ",0"
 	}
 
+	cnLnkName := "守望先锋-国服（ReFS）.lnk"
+	glLnkName := "守望先锋-国际服（ReFS）.lnk"
+	if DetectedStorageMode(cfg) == config.StorageModeDiff {
+		cnLnkName = "守望先锋-国服（差分VHDX）.lnk"
+		glLnkName = "守望先锋-国际服（差分VHDX）.lnk"
+	}
+
 	script := fmt.Sprintf(`$ErrorActionPreference='Stop'
 $sh = New-Object -ComObject WScript.Shell
 $items = @(
-  @{ Name='守望先锋-国服（ReFS）.lnk'; Args='--switch CN' },
-  @{ Name='守望先锋-国际服（ReFS）.lnk'; Args='--switch Global' }
+  @{ Name='%s'; Args='--switch CN' },
+  @{ Name='%s'; Args='--switch Global' }
 )
 foreach ($it in $items) {
   $lnk = $sh.CreateShortcut((Join-Path '%s' $it.Name))
@@ -376,23 +599,22 @@ foreach ($it in $items) {
   $lnk.IconLocation = '%s'
   $lnk.Save()
 }
-`, escapePS(desktop), escapePS(exePath), escapePS(filepath.Dir(exePath)), escapePS(iconLoc))
+`, escapePS(cnLnkName), escapePS(glLnkName), escapePS(desktop), escapePS(exePath), escapePS(filepath.Dir(exePath)), escapePS(iconLoc))
 
 	out, code, err := winapi.RunHiddenCommand("powershell.exe", "-NoProfile", "-Command", script)
 	if err != nil || code != 0 {
 		return fmt.Errorf("创建桌面快捷方式失败: %s %v", strings.TrimSpace(out), err)
 	}
-	logFn("已更新桌面快捷方式：守望先锋-国服（ReFS）.lnk / 守望先锋-国际服（ReFS）.lnk（无黑框 GUI 模式）")
+	logFn(fmt.Sprintf("已更新桌面快捷方式：%s / %s（无黑框 GUI 模式）", cnLnkName, glLnkName))
 	return nil
 }
 
 // CreateAccountDesktopShortcut creates a one-click desktop shortcut for a specific (account, regionCode) pair.
 func CreateAccountDesktopShortcut(cfg config.Config, account, regionCode, note string, logFn func(string)) error {
-	exePath, err := os.Executable()
+	exePath, err := EnsureExeInRuntimeDir(cfg, logFn)
 	if err != nil {
 		return err
 	}
-	exePath, _ = filepath.Abs(exePath)
 	desktop := filepath.Join(os.Getenv("USERPROFILE"), "Desktop")
 	iconLoc := cfg.Launcher + ",0"
 	if _, err := os.Stat(cfg.Launcher); err != nil {

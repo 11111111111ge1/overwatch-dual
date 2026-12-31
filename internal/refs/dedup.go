@@ -16,6 +16,7 @@ var seasonPrefixRe = regexp.MustCompile(`^(\d+)\.(\d+)`)
 
 // SeasonDedupStatus reports whether both CN & Global are on a new synchronized Major.Minor season.
 type SeasonDedupStatus struct {
+	StorageMode     string `json:"storageMode"`
 	Ready           bool   `json:"ready"`
 	CNVersion       string `json:"cnVersion"`
 	GlobalVersion   string `json:"globalVersion"`
@@ -80,10 +81,19 @@ func locateCNAndGlobalDirs(cfg config.Config) (cnDir string, cnSt FolderStatus, 
 
 // CheckSeasonDedup compares CN & Global Major.Minor versions against cfg.LastDedupSeason.
 func CheckSeasonDedup(cfg config.Config) SeasonDedupStatus {
+	mode := DetectedStorageMode(cfg)
+	if mode == "" {
+		mode = cfg.EffectiveStorageModePref()
+	}
 	st := SeasonDedupStatus{
+		StorageMode:     mode,
 		LastDedupSeason: cfg.LastDedupSeason,
 		LastDedupTime:   cfg.LastDedupTime,
 		LastDedupBytes:  cfg.LastDedupBytes,
+	}
+	if mode == config.StorageModeDiff {
+		st.Message = "当前为差分 VHDX 模式（NTFS 父子盘共享基线块），无需也不适用 ReFS 卷内块克隆去重"
+		return st
 	}
 	_, cnSt, _, glSt, err := locateCNAndGlobalDirs(cfg)
 	if err != nil {
@@ -123,11 +133,14 @@ func CheckSeasonDedup(cfg config.Config) SeasonDedupStatus {
 // so both versions share physical ReFS blocks again after season patches.
 func DeduplicateIdenticalFiles(cfg config.Config, logFn func(string)) (DedupResult, error) {
 	res := DedupResult{}
+	if DetectedStorageMode(cfg) == config.StorageModeDiff {
+		return res, fmt.Errorf("当前为差分 VHDX 模式（NTFS），不支持 ReFS 块克隆去重")
+	}
 	if err := cfg.Validate(); err != nil {
 		return res, err
 	}
 
-	mutexName := "Local\\OverwatchDualSwitcher-" + cfg.DriveLetter
+	mutexName := "Local\\OverwatchDualSwitcher-" + cfg.MutexKey()
 	hMutex, err := winapi.AcquireNamedMutex(mutexName)
 	if err != nil {
 		return res, err
@@ -241,7 +254,7 @@ func DeduplicateIdenticalFiles(cfg config.Config, logFn func(string)) (DedupResu
 	logFn(fmt.Sprintf("扫描完成：共 %d 个文件，其中大小一致（≥4 KiB）的候选文件 %d 个，开始 SHA256 比对与块克隆…",
 		res.ScannedFiles, res.SameSizeCandidates))
 
-	freeBefore := winapi.GetVolumeInfo(cfg.DriveRoot()).FreeBytes
+	freeBefore := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
 
 	for i, c := range candidates {
 		hA, err := sha256File(c.pathA)
@@ -278,7 +291,7 @@ func DeduplicateIdenticalFiles(cfg config.Config, logFn func(string)) (DedupResu
 		}
 	}
 
-	freeAfter := winapi.GetVolumeInfo(cfg.DriveRoot()).FreeBytes
+	freeAfter := getVolumeInfoFn(cfg.MountRoot()).FreeBytes
 	if freeAfter >= freeBefore {
 		res.VolumeFreeDeltaBytes = int64(freeAfter - freeBefore)
 	} else {

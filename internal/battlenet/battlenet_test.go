@@ -260,6 +260,25 @@ func TestAccountBookCRUDDedupeAndSort(t *testing.T) {
 	if len(reloaded) != 4 {
 		t.Fatalf("expected 4 reloaded accounts, got %+v", reloaded)
 	}
+
+	// Update note & clear note
+	book, updated, err := UpdateAccountNote(reloaded, "tw@example.com", "TW", "新备注")
+	if err != nil || !updated {
+		t.Fatalf("UpdateAccountNote failed: updated=%v err=%v", updated, err)
+	}
+	if book[1].Note != "新备注" {
+		t.Errorf("expected updated note '新备注', got %q", book[1].Note)
+	}
+	book, updated, err = UpdateAccountNote(book, "TW@example.com", "tw", "  ")
+	if err != nil || !updated {
+		t.Fatalf("UpdateAccountNote clear failed: updated=%v err=%v", updated, err)
+	}
+	if book[1].Note != "" {
+		t.Errorf("expected cleared note '', got %q", book[1].Note)
+	}
+	if _, _, err := UpdateAccountNote(book, "missing@example.com", "CN", "x"); err == nil {
+		t.Errorf("expected error for missing account note update")
+	}
 }
 
 func TestAccountBookLegacyAndFallbackSeeding(t *testing.T) {

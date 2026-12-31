@@ -10,7 +10,7 @@
 [CmdletBinding()]
 param(
     [int]$Port = 4173,
-    [ValidateSet("ready_cn", "ready_global", "fresh_install", "vhdx_unmounted", "season_dedup", "neac_stalled", "ow_running", "quick_switch")]
+    [ValidateSet("ready_cn", "ready_global", "win10_diff_ready", "win10_diff_fresh", "fresh_install", "vhdx_unmounted", "season_dedup", "neac_stalled", "ow_running", "quick_switch")]
     [string]$Scenario = "ready_cn",
     [switch]$NoBrowser
 )

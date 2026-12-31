@@ -2,7 +2,7 @@ $ErrorActionPreference='Stop'
 $cfgPath=Join-Path $PSScriptRoot 'settings.psd1'
 if(!(Test-Path -LiteralPath $cfgPath -PathType Leaf)){throw 'Create settings.psd1 from settings.example.psd1 first.'}
 $cfg=Import-PowerShellDataFile -LiteralPath $cfgPath
-if($cfg.DriveLetter -cnotmatch '^[D-Z]$' -or $cfg.VolumeLabel -notmatch '^[A-Za-z0-9-]{1,32}$'){throw 'Invalid drive or label'}
+if($cfg.VolumeLabel -notmatch '^[A-Za-z0-9-]{1,32}$'){throw 'Invalid VolumeLabel'}
 if($cfg.CapacityGiB -isnot [int] -or $cfg.CapacityGiB -lt 100 -or $cfg.CapacityGiB -gt 2048){throw 'CapacityGiB must be an integer from 100 to 2048'}
 foreach($k in @('CNBranch','GlobalBranch','CNRegion','GlobalRegion')){if($cfg[$k] -notmatch '^[A-Za-z0-9_-]{2,12}$'){throw "Invalid setting: $k"}}
 if($cfg.CNBranch -eq $cfg.GlobalBranch){throw 'Branches must differ'}
@@ -10,6 +10,11 @@ foreach($k in @('CNSource','GlobalSource','Launcher')){
     $s=[string]$cfg[$k]
     if($s -notmatch '^[A-Za-z]:\\' -or $s -match '[\r\n"]' -or [IO.Path]::GetFullPath($s) -ne $s -or [IO.Path]::GetPathRoot($s) -eq $s){throw "Not a full safe path: $k"}
 }
+$storageModePref = if($cfg.ContainsKey('StorageMode') -and ![string]::IsNullOrWhiteSpace([string]$cfg.StorageMode)){
+    ([string]$cfg.StorageMode).Trim().ToLowerInvariant()
+}else{'auto'}
+if($storageModePref -notin @('auto','refs','diff')){throw "Invalid StorageMode (expected auto/refs/diff): $storageModePref"}
+
 # Optional account switch & local snapshot settings (backward-compatible defaults)
 $enableAccountSwitch = if($cfg.ContainsKey('EnableAccountSwitch')){[bool]$cfg.EnableAccountSwitch}else{$false}
 $enableAuthSnapshot  = if($cfg.ContainsKey('EnableAuthSnapshot')){[bool]$cfg.EnableAuthSnapshot}else{$false}
@@ -40,20 +45,74 @@ $snapshotRoot = if($cfg.ContainsKey('SnapshotRoot') -and ![string]::IsNullOrWhit
 }
 $root=$PSScriptRoot
 if($root -notmatch '^[A-Za-z]:\\' -or $root -match '[\r\n"]'){throw 'Invalid runtime folder'}
-$letter=$cfg.DriveLetter
-$drive=$letter+':\'
+$mountDir = if($cfg.ContainsKey('MountDir') -and ![string]::IsNullOrWhiteSpace([string]$cfg.MountDir)){
+    ([string]$cfg.MountDir).Trim().TrimEnd('\')
+}else{
+    Join-Path $root 'Mount'
+}
+if($mountDir -notmatch '^[A-Za-z]:\\' -or $mountDir -match '[\r\n"'']' -or [IO.Path]::GetPathRoot($mountDir).TrimEnd('\') -ieq $mountDir){
+    throw "Invalid MountDir (must be a non-root folder path): $mountDir"
+}
+if($mountDir.Equals($root.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)){
+    throw 'MountDir must not equal runtime folder'
+}
+$mountRoot = $mountDir + '\'
 $label=$cfg.VolumeLabel
 $capacity=[long]$cfg.CapacityGiB * 1GB
 $vhd=Join-Path $root 'Overwatch-ReFS.vhdx'
-$active=Join-Path $drive 'Overwatch'
-$cnFolder=Join-Path $drive 'Overwatch-CN'
-$globalFolder=Join-Path $drive 'Overwatch-Global'
+$baseVhd=Join-Path $root 'Overwatch-Base.vhdx'
+$cnVhd=Join-Path $root 'Overwatch-CN.vhdx'
+$globalVhd=Join-Path $root 'Overwatch-Global.vhdx'
+$diffStatePath=Join-Path $root 'diff-state.json'
+$active=Join-Path $mountDir 'Overwatch'
+$cnFolder=Join-Path $mountDir 'Overwatch-CN'
+$globalFolder=Join-Path $mountDir 'Overwatch-Global'
+$sha = [Security.Cryptography.SHA256]::Create()
+try {
+    $hashBytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($mountDir.ToLowerInvariant()))
+    $mutexKey = ([BitConverter]::ToString($hashBytes, 0, 6)).Replace('-','').ToLowerInvariant()
+} finally { $sha.Dispose() }
+
+function Get-DetectedStorageMode {
+    if((Test-Path -LiteralPath $baseVhd -PathType Leaf) -or (Test-Path -LiteralPath $cnVhd -PathType Leaf) -or (Test-Path -LiteralPath $globalVhd -PathType Leaf)){
+        return 'diff'
+    }
+    if(Test-Path -LiteralPath $vhd -PathType Leaf){
+        return 'refs'
+    }
+    return ''
+}
+function Resolve-StorageMode {
+    $detected = Get-DetectedStorageMode
+    if($detected){ return $detected }
+    if($storageModePref -eq 'refs' -or $storageModePref -eq 'diff'){ return $storageModePref }
+    if((Get-Command Format-Volume).Parameters.ContainsKey('DevDrive')){ return 'refs' }
+    return 'diff'
+}
+function Get-MountedVolume {
+    Get-CimInstance -ClassName Win32_Volume -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -and $_.Name.Equals($mountRoot, [StringComparison]::OrdinalIgnoreCase) } |
+        Select-Object -First 1
+}
+function Test-StorageMounted {
+    $mode = Resolve-StorageMode
+    $wantFS = if($mode -eq 'diff'){'NTFS'}else{'ReFS'}
+    $v = Get-MountedVolume
+    return ($null -ne $v -and $v.FileSystem -eq $wantFS -and $v.Label -eq $label)
+}
+function Test-ReFSMounted {
+    return (Test-StorageMounted)
+}
 function AssertVolume {
-    $d=[IO.DriveInfo]::new($drive)
-    if(!$d.IsReady -or $d.DriveFormat -ne 'ReFS' -or $d.VolumeLabel -ne $label){throw 'Wrong ReFS volume'}
+    $mode = Resolve-StorageMode
+    $wantFS = if($mode -eq 'diff'){'NTFS'}else{'ReFS'}
+    $v = Get-MountedVolume
+    if($null -eq $v -or $v.FileSystem -ne $wantFS -or $v.Label -ne $label){
+        throw "Wrong or unmounted $wantFS VHDX folder: $mountDir"
+    }
 }
 function AssertIdle {
-    if(@(Get-Process -Name 'Battle.net','Battle.net Launcher','Agent','Overwatch' -ErrorAction SilentlyContinue).Count){throw 'Close Overwatch, Battle.net and Agent first.'}
+    if(@(Get-Process -Name 'Battle.net','Battle.net Launcher','Agent','Overwatch','NeacLoader' -ErrorAction SilentlyContinue).Count){throw 'Close Overwatch, Battle.net and Agent first.'}
 }
 function GameBranch([string]$p){
     if(!(Test-Path -LiteralPath $p -PathType Container)){return $null}

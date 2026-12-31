@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,51 +12,68 @@ import (
 	"strings"
 )
 
-// Config holds all persistent settings for Overwatch Dual-ReFS Manager.
+// Storage mode constants.
+const (
+	StorageModeAuto = "auto"
+	StorageModeReFS = "refs"
+	StorageModeDiff = "diff"
+)
+
+// Config holds all persistent settings for Overwatch Dual Manager (ReFS VHDX or Differencing VHDX).
 type Config struct {
-	RuntimeDir          string `json:"runtimeDir"`
-	DriveLetter         string `json:"driveLetter"`
-	VolumeLabel         string `json:"volumeLabel"`
-	CapacityGiB         int    `json:"capacityGiB"`
-	CNSource            string `json:"cnSource"`
-	GlobalSource        string `json:"globalSource"`
-	Launcher            string `json:"launcher"`
-	CNBranch            string `json:"cnBranch"`
-	GlobalBranch        string `json:"globalBranch"`
-	CNRegion            string `json:"cnRegion"`
-	GlobalRegion        string `json:"globalRegion"`
-	EnableAccountSwitch bool   `json:"enableAccountSwitch"`
-	EnableAuthSnapshot  bool   `json:"enableAuthSnapshot"`
-	AutoCloseBattleNet  bool   `json:"autoCloseBattleNet"`
-	CNAccount           string `json:"cnAccount"`
-	GlobalAccount       string `json:"globalAccount"`
+	RuntimeDir              string `json:"runtimeDir"`
+	MountDir                string `json:"mountDir"`
+	StorageMode             string `json:"storageMode"`
+	VolumeLabel             string `json:"volumeLabel"`
+	CapacityGiB             int    `json:"capacityGiB"`
+	CNSource                string `json:"cnSource"`
+	GlobalSource            string `json:"globalSource"`
+	Launcher                string `json:"launcher"`
+	CNBranch                string `json:"cnBranch"`
+	GlobalBranch            string `json:"globalBranch"`
+	CNRegion                string `json:"cnRegion"`
+	GlobalRegion            string `json:"globalRegion"`
+	EnableAccountSwitch     bool   `json:"enableAccountSwitch"`
+	EnableAuthSnapshot      bool   `json:"enableAuthSnapshot"`
+	AutoCloseBattleNet      bool   `json:"autoCloseBattleNet"`
+	CNAccount               string `json:"cnAccount"`
+	GlobalAccount           string `json:"globalAccount"`
 	CNLanguage              string `json:"cnLanguage"`
 	GlobalLanguage          string `json:"globalLanguage"`
 	BattleNetConfigPath     string `json:"battleNetConfigPath"`
 	SnapshotRoot            string `json:"snapshotRoot"`
 	DebugMode               bool   `json:"debugMode"`
+	StreamerMode            bool   `json:"streamerMode"`
 	AutoDedupOnSeasonUpdate bool   `json:"autoDedupOnSeasonUpdate"`
+	AutoCheckUpdate         bool   `json:"autoCheckUpdate"`
+	UpdateRepo              string `json:"updateRepo,omitempty"`
+	UpdateMirror            string `json:"updateMirror,omitempty"`
 	LastDedupSeason         string `json:"lastDedupSeason"`
 	LastDedupTime           string `json:"lastDedupTime"`
 	LastDedupBytes          int64  `json:"lastDedupBytes"`
+	LastActiveMode          string `json:"lastActiveMode,omitempty"`
+}
+
+var driveAbsRe = regexp.MustCompile(`^[A-Za-z]:\\`)
+
+func defaultDataDir() string {
+	if override := strings.TrimSpace(os.Getenv("OVERWATCH_DUAL_CONFIG_DIR")); override != "" {
+		return filepath.Clean(override)
+	}
+	localAppData := os.Getenv("LOCALAPPDATA")
+	if localAppData == "" {
+		home, _ := os.UserHomeDir()
+		localAppData = filepath.Join(home, "AppData", "Local")
+	}
+	return filepath.Join(localAppData, "OverwatchDualRefs")
 }
 
 func DefaultConfigPath() string {
-	localAppData := os.Getenv("LOCALAPPDATA")
-	if localAppData == "" {
-		home, _ := os.UserHomeDir()
-		localAppData = filepath.Join(home, "AppData", "Local")
-	}
-	return filepath.Join(localAppData, "OverwatchDualRefs", "config.json")
+	return filepath.Join(defaultDataDir(), "config.json")
 }
 
 func DefaultSnapshotRoot() string {
-	localAppData := os.Getenv("LOCALAPPDATA")
-	if localAppData == "" {
-		home, _ := os.UserHomeDir()
-		localAppData = filepath.Join(home, "AppData", "Local")
-	}
-	return filepath.Join(localAppData, "OverwatchDualRefs", "Snapshots")
+	return filepath.Join(defaultDataDir(), "Snapshots")
 }
 
 func DefaultBattleNetConfigPath() string {
@@ -68,23 +87,27 @@ func DefaultBattleNetConfigPath() string {
 
 func DefaultConfig() Config {
 	home, _ := os.UserHomeDir()
+	runtimeDir := filepath.Join(home, "Overwatch-Dual-Test")
 	return Config{
-		RuntimeDir:          filepath.Join(home, "Overwatch-Dual-Test"),
-		DriveLetter:         "R",
-		VolumeLabel:         "Overwatch-ReFS",
-		CapacityGiB:         200,
-		CNSource:            `C:\Program Files (x86)\Overwatch`,
-		GlobalSource:        filepath.Join(home, "Overwatch-Dual-Test", "Overwatch"),
-		Launcher:            `C:\Program Files (x86)\Battle.net\Battle.net Launcher.exe`,
-		CNBranch:            "cn",
-		GlobalBranch:        "kr",
-		CNRegion:            "CN",
-		GlobalRegion:        "TW",
+		RuntimeDir:              runtimeDir,
+		MountDir:                filepath.Join(runtimeDir, "Mount"),
+		StorageMode:             StorageModeAuto,
+		VolumeLabel:             "Overwatch-ReFS",
+		CapacityGiB:             200,
+		CNSource:                `C:\Program Files (x86)\Overwatch`,
+		GlobalSource:            filepath.Join(runtimeDir, "Overwatch"),
+		Launcher:                `C:\Program Files (x86)\Battle.net\Battle.net Launcher.exe`,
+		CNBranch:                "cn",
+		GlobalBranch:            "kr",
+		CNRegion:                "CN",
+		GlobalRegion:            "TW",
 		EnableAccountSwitch:     false,
 		EnableAuthSnapshot:      false,
 		AutoCloseBattleNet:      true,
 		DebugMode:               false,
+		StreamerMode:            false,
 		AutoDedupOnSeasonUpdate: true,
+		AutoCheckUpdate:         true,
 	}
 }
 
@@ -102,32 +125,138 @@ func (c Config) EffectiveSnapshotRoot() string {
 	return DefaultSnapshotRoot()
 }
 
-func (c Config) DriveRoot() string {
-	return strings.ToUpper(strings.TrimSpace(c.DriveLetter)) + `:\`
+// EffectiveMountDir returns the cleaned NTFS folder mount point path without trailing backslash.
+func (c Config) EffectiveMountDir() string {
+	if m := strings.TrimSpace(c.MountDir); m != "" {
+		return filepath.Clean(m)
+	}
+	if r := strings.TrimSpace(c.RuntimeDir); r != "" {
+		return filepath.Join(filepath.Clean(r), "Mount")
+	}
+	return ""
+}
+
+// MountRoot returns the NTFS folder mount point path with a trailing backslash (required by Win32 volume APIs).
+func (c Config) MountRoot() string {
+	m := c.EffectiveMountDir()
+	if m == "" {
+		return ""
+	}
+	if !strings.HasSuffix(m, `\`) {
+		m += `\`
+	}
+	return m
+}
+
+// MutexKey returns a safe, stable identifier derived from EffectiveMountDir for Windows named mutexes.
+func (c Config) MutexKey() string {
+	sum := sha256.Sum256([]byte(strings.ToLower(c.EffectiveMountDir())))
+	return hex.EncodeToString(sum[:6])
 }
 
 func (c Config) VHDXPath() string {
 	return filepath.Join(c.RuntimeDir, "Overwatch-ReFS.vhdx")
 }
 
+// BaseVHDXPath returns the parent read-only NTFS VHDX path used by Differencing VHDX mode.
+func (c Config) BaseVHDXPath() string {
+	return filepath.Join(c.RuntimeDir, "Overwatch-Base.vhdx")
+}
+
+// PendingInitStatePath returns the path to pending-init.json tracking single-source clones awaiting first update.
+func (c Config) PendingInitStatePath() string {
+	return filepath.Join(c.RuntimeDir, "pending-init.json")
+}
+
+// CNVHDXPath returns the CN differencing child VHDX path.
+func (c Config) CNVHDXPath() string {
+	return filepath.Join(c.RuntimeDir, "Overwatch-CN.vhdx")
+}
+
+// GlobalVHDXPath returns the Global differencing child VHDX path.
+func (c Config) GlobalVHDXPath() string {
+	return filepath.Join(c.RuntimeDir, "Overwatch-Global.vhdx")
+}
+
+// DiffStatePath returns the metadata marker path written after Differencing VHDX migration finishes.
+func (c Config) DiffStatePath() string {
+	return filepath.Join(c.RuntimeDir, "diff-state.json")
+}
+
+// EffectiveStorageModePref normalizes the configured storage mode preference ("auto", "refs", or "diff").
+func (c Config) EffectiveStorageModePref() string {
+	switch strings.ToLower(strings.TrimSpace(c.StorageMode)) {
+	case StorageModeReFS:
+		return StorageModeReFS
+	case StorageModeDiff:
+		return StorageModeDiff
+	default:
+		return StorageModeAuto
+	}
+}
+
 func (c Config) ActiveDir() string {
-	return filepath.Join(c.DriveRoot(), "Overwatch")
+	return filepath.Join(c.EffectiveMountDir(), "Overwatch")
 }
 
 func (c Config) CNDir() string {
-	return filepath.Join(c.DriveRoot(), "Overwatch-CN")
+	return filepath.Join(c.EffectiveMountDir(), "Overwatch-CN")
 }
 
 func (c Config) GlobalDir() string {
-	return filepath.Join(c.DriveRoot(), "Overwatch-Global")
+	return filepath.Join(c.EffectiveMountDir(), "Overwatch-Global")
+}
+
+func isDriveRoot(p string) bool {
+	cleaned := filepath.Clean(p)
+	vol := filepath.VolumeName(cleaned)
+	if vol == "" {
+		return false
+	}
+	return strings.EqualFold(cleaned, vol+`\`) || strings.EqualFold(cleaned, vol)
+}
+
+func isSubPath(child, parent string) bool {
+	c := strings.ToLower(filepath.Clean(child))
+	p := strings.ToLower(filepath.Clean(parent))
+	if !strings.HasSuffix(p, `\`) {
+		p += `\`
+	}
+	return strings.HasPrefix(c, p)
 }
 
 func (c Config) Validate() error {
-	if !regexp.MustCompile(`^[D-Z]$`).MatchString(c.DriveLetter) {
-		return fmt.Errorf("盘符必须为 D-Z 单个大写字母，当前为 %q", c.DriveLetter)
+	rawRuntime := strings.TrimSpace(c.RuntimeDir)
+	if rawRuntime == "" || !filepath.IsAbs(rawRuntime) {
+		return fmt.Errorf("运行目录（存放 VHDX）必须是绝对路径")
 	}
+	if strings.ContainsAny(rawRuntime, "\r\n\"'") {
+		return fmt.Errorf("运行目录包含非法字符")
+	}
+	runtimeDir := filepath.Clean(rawRuntime)
+
+	mountDir := c.EffectiveMountDir()
+	if mountDir == "" || !filepath.IsAbs(mountDir) || !driveAbsRe.MatchString(mountDir) {
+		return fmt.Errorf("VHDX 挂载文件夹必须是带盘符的绝对路径（如 C:\\Overwatch-Dual\\Mount）")
+	}
+	if strings.ContainsAny(mountDir, "\r\n\"'") {
+		return fmt.Errorf("VHDX 挂载文件夹路径包含非法字符")
+	}
+	if isDriveRoot(mountDir) {
+		return fmt.Errorf("VHDX 挂载文件夹不能是磁盘根目录（%s），请指定一个空文件夹路径", mountDir)
+	}
+	if strings.EqualFold(mountDir, runtimeDir) {
+		return fmt.Errorf("VHDX 挂载文件夹不能与运行目录相同，请使用子文件夹（如 %s）或其它空文件夹", filepath.Join(runtimeDir, "Mount"))
+	}
+	if isSubPath(runtimeDir, mountDir) {
+		return fmt.Errorf("运行目录（存放 VHDX）不能位于挂载文件夹内部")
+	}
+
 	if !regexp.MustCompile(`^[A-Za-z0-9-]{1,32}$`).MatchString(c.VolumeLabel) {
 		return fmt.Errorf("卷标格式非法：%q", c.VolumeLabel)
+	}
+	if sm := strings.ToLower(strings.TrimSpace(c.StorageMode)); sm != "" && sm != StorageModeAuto && sm != StorageModeReFS && sm != StorageModeDiff {
+		return fmt.Errorf("存储模式非法：%q（仅支持 auto / refs / diff）", c.StorageMode)
 	}
 	if c.CapacityGiB < 100 || c.CapacityGiB > 2048 {
 		return fmt.Errorf("虚拟磁盘容量需在 100~2048 GiB 之间，当前为 %d", c.CapacityGiB)
@@ -137,9 +266,6 @@ func (c Config) Validate() error {
 	}
 	if strings.TrimSpace(c.CNRegion) == "" || strings.TrimSpace(c.GlobalRegion) == "" {
 		return fmt.Errorf("区服代码不能为空")
-	}
-	if strings.TrimSpace(c.RuntimeDir) == "" || !filepath.IsAbs(c.RuntimeDir) {
-		return fmt.Errorf("运行目录（存放 VHDX）必须是绝对路径")
 	}
 	if strings.TrimSpace(c.Launcher) == "" || !filepath.IsAbs(c.Launcher) {
 		return fmt.Errorf("战网启动器路径必须是绝对路径")
@@ -157,16 +283,33 @@ func (c Config) Validate() error {
 	return nil
 }
 
+// LoadFromPath loads and normalizes a config.json from an explicit file path (used e.g. by SYSTEM --auto-mount).
+func LoadFromPath(cfgPath string) (Config, error) {
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return DefaultConfig(), fmt.Errorf("读取配置文件失败 (%s): %w", cfgPath, err)
+	}
+	cfg := DefaultConfig()
+	// Clear MountDir before unmarshaling so legacy configs without "mountDir" derive from their own runtimeDir.
+	cfg.MountDir = ""
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return cfg, fmt.Errorf("解析配置文件失败: %w", err)
+	}
+	if strings.TrimSpace(cfg.RuntimeDir) != "" {
+		cfg.RuntimeDir = filepath.Clean(strings.TrimSpace(cfg.RuntimeDir))
+	}
+	cfg.MountDir = cfg.EffectiveMountDir()
+	cfg.StorageMode = cfg.EffectiveStorageModePref()
+	return cfg, nil
+}
+
 // Load loads config.json; if absent, tries importing an existing settings.psd1.
+// Loading an older config.json without mountDir derives mountDir in memory without mutating the file on disk.
 func Load() (Config, string, error) {
 	cfgPath := DefaultConfigPath()
-	if data, err := os.ReadFile(cfgPath); err == nil {
-		cfg := DefaultConfig()
-		if err := json.Unmarshal(data, &cfg); err != nil {
-			return cfg, cfgPath, fmt.Errorf("解析配置文件失败: %w", err)
-		}
-		cfg.DriveLetter = strings.ToUpper(strings.TrimSpace(cfg.DriveLetter))
-		return cfg, cfgPath, nil
+	if _, err := os.Stat(cfgPath); err == nil {
+		cfg, loadErr := LoadFromPath(cfgPath)
+		return cfg, cfgPath, loadErr
 	}
 
 	cfg := DefaultConfig()
@@ -186,7 +329,15 @@ func Load() (Config, string, error) {
 }
 
 func Save(cfg Config) error {
-	cfg.DriveLetter = strings.ToUpper(strings.TrimSpace(cfg.DriveLetter))
+	if strings.TrimSpace(cfg.RuntimeDir) != "" {
+		cfg.RuntimeDir = filepath.Clean(strings.TrimSpace(cfg.RuntimeDir))
+	}
+	cfg.MountDir = cfg.EffectiveMountDir()
+	if strings.TrimSpace(cfg.StorageMode) == "" {
+		cfg.StorageMode = StorageModeAuto
+	} else {
+		cfg.StorageMode = strings.ToLower(strings.TrimSpace(cfg.StorageMode))
+	}
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -208,6 +359,7 @@ func tryImportPSD1(path string) (Config, bool) {
 	}
 	cfg := DefaultConfig()
 	cfg.RuntimeDir = filepath.Dir(path)
+	cfg.MountDir = filepath.Join(cfg.RuntimeDir, "Mount")
 
 	reStr := regexp.MustCompile(`^\s*([A-Za-z0-9_]+)\s*=\s*'([^']*)'`)
 	reNum := regexp.MustCompile(`^\s*([A-Za-z0-9_]+)\s*=\s*(\d+)`)
@@ -221,8 +373,14 @@ func tryImportPSD1(path string) (Config, bool) {
 		if m := reStr.FindStringSubmatch(line); len(m) == 3 {
 			k, v := m[1], m[2]
 			switch k {
-			case "DriveLetter":
-				cfg.DriveLetter = strings.ToUpper(v)
+			case "MountDir":
+				if strings.TrimSpace(v) != "" {
+					cfg.MountDir = filepath.Clean(strings.TrimSpace(v))
+				}
+			case "StorageMode":
+				if strings.TrimSpace(v) != "" {
+					cfg.StorageMode = strings.ToLower(strings.TrimSpace(v))
+				}
 			case "VolumeLabel":
 				cfg.VolumeLabel = v
 			case "CNSource":

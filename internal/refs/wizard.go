@@ -14,6 +14,7 @@ import (
 // InstallWizardState aggregates environment checks, auto-detected paths, and step completion for the Install Wizard.
 type InstallWizardState struct {
 	Preflight            PreflightReport `json:"preflight"`
+	StorageMode          string          `json:"storageMode"` // "refs" | "diff"
 	DetectedLauncher     string          `json:"detectedLauncher"`
 	DetectedCNSource     string          `json:"detectedCNSource"`
 	DetectedGlobalSource string          `json:"detectedGlobalSource"`
@@ -22,6 +23,8 @@ type InstallWizardState struct {
 	GlobalFolder         FolderStatus    `json:"globalFolder"`
 	VHDXReady            bool            `json:"vhdxReady"`
 	DualMigrated         bool            `json:"dualMigrated"`
+	PendingCN            bool            `json:"pendingCN"`
+	PendingGlobal        bool            `json:"pendingGlobal"`
 	ShortcutsReady       bool            `json:"shortcutsReady"`
 	RecommendedStep      int             `json:"recommendedStep"` // 1..5
 	StepsDone            []bool          `json:"stepsDone"`       // length 5 for steps 1..5
@@ -30,12 +33,15 @@ type InstallWizardState struct {
 
 // UninstallPreview describes all local artifacts managed by this tool so the user can review before uninstalling.
 type UninstallPreview struct {
+	StorageMode      string   `json:"storageMode"`
 	Shortcuts        []string `json:"shortcuts"`
 	VHDXPath         string   `json:"vhdxPath"`
+	VHDXFiles        []string `json:"vhdxFiles"`
 	VHDXExists       bool     `json:"vhdxExists"`
 	VHDXSizeBytes    int64    `json:"vhdxSizeBytes"`
-	DriveMounted     bool     `json:"driveMounted"`
-	DriveRoot        string   `json:"driveRoot"`
+	Mounted          bool     `json:"mounted"`
+	MountDir         string   `json:"mountDir"`
+	AutoMountEnabled bool     `json:"autoMountEnabled"`
 	ConfigDir        string   `json:"configDir"`
 	ConfigDirExists  bool     `json:"configDirExists"`
 	SnapshotRoot     string   `json:"snapshotRoot"`
@@ -47,6 +53,7 @@ type UninstallPreview struct {
 // UninstallOptions controls which components are removed during uninstall.
 type UninstallOptions struct {
 	RemoveShortcuts bool `json:"removeShortcuts"`
+	RemoveAutoMount bool `json:"removeAutoMount"`
 	DismountVHDX    bool `json:"dismountVHDX"`
 	DeleteVHDX      bool `json:"deleteVHDX"`
 	RemoveSnapshots bool `json:"removeSnapshots"`
@@ -85,6 +92,8 @@ func FindManagedShortcuts() []string {
 		}
 		if name == "守望先锋-国服（ReFS）.lnk" ||
 			name == "守望先锋-国际服（ReFS）.lnk" ||
+			name == "守望先锋-国服（差分VHDX）.lnk" ||
+			name == "守望先锋-国际服（差分VHDX）.lnk" ||
 			strings.HasPrefix(name, "守望先锋-CN-") ||
 			strings.HasPrefix(name, "守望先锋-TW-") ||
 			strings.HasPrefix(name, "守望先锋-KR-") ||
@@ -162,45 +171,71 @@ func detectOverwatchSources(cfg config.Config) (string, string) {
 // GetInstallWizardState inspects current deployment progress and computes the recommended wizard step.
 func GetInstallWizardState(cfg config.Config) InstallWizardState {
 	pre := RunPreflight(cfg)
+	mode := pre.EffectiveStorageMode
 	st := InstallWizardState{
-		Preflight:            pre,
-		DetectedLauncher:     detectLauncherPath(cfg.Launcher),
-		StepsDone:            make([]bool, 5),
-		RecommendedStep:      1,
+		Preflight:        pre,
+		StorageMode:      mode,
+		DetectedLauncher: detectLauncherPath(cfg.Launcher),
+		StepsDone:        make([]bool, 5),
+		RecommendedStep:  1,
 	}
 	st.DetectedCNSource, st.DetectedGlobalSource = detectOverwatchSources(cfg)
+	pending := readPendingInitState(cfg)
+	st.PendingCN = pending.PendingCN
+	st.PendingGlobal = pending.PendingGlobal
 
-	st.VHDXReady = pre.VHDXExists &&
-		pre.DriveReady &&
-		strings.EqualFold(pre.DriveFileSystem, "ReFS") &&
-		pre.DriveLabel == cfg.VolumeLabel
+	if mode == config.StorageModeDiff {
+		st.VHDXReady = pre.DiffVHDX.BaseExists &&
+			pre.MountReady &&
+			strings.EqualFold(pre.MountFileSystem, "NTFS") &&
+			pre.MountLabel == cfg.VolumeLabel
+		if st.VHDXReady {
+			st.ActiveFolder = ReadBuildInfo(activeDirFn(cfg))
+		}
+		st.DualMigrated = IsDiffMigrated(cfg)
+	} else {
+		st.VHDXReady = pre.VHDXExists &&
+			pre.MountReady &&
+			strings.EqualFold(pre.MountFileSystem, "ReFS") &&
+			pre.MountLabel == cfg.VolumeLabel
 
-	if st.VHDXReady {
-		st.ActiveFolder = ReadBuildInfo(activeDirFn(cfg))
-		st.CNFolder = ReadBuildInfo(cnDirFn(cfg))
-		st.GlobalFolder = ReadBuildInfo(globalDirFn(cfg))
-		count := 0
-		if st.ActiveFolder.Exists && st.ActiveFolder.Error == "" {
-			count++
+		if st.VHDXReady {
+			st.ActiveFolder = ReadBuildInfo(activeDirFn(cfg))
+			st.CNFolder = ReadBuildInfo(cnDirFn(cfg))
+			st.GlobalFolder = ReadBuildInfo(globalDirFn(cfg))
+			count := 0
+			if st.ActiveFolder.Exists && st.ActiveFolder.Error == "" {
+				count++
+			}
+			if st.CNFolder.Exists && st.CNFolder.Error == "" {
+				count++
+			}
+			if st.GlobalFolder.Exists && st.GlobalFolder.Error == "" {
+				count++
+			}
+			st.DualMigrated = count >= 2
 		}
-		if st.CNFolder.Exists && st.CNFolder.Error == "" {
-			count++
-		}
-		if st.GlobalFolder.Exists && st.GlobalFolder.Error == "" {
-			count++
-		}
-		st.DualMigrated = count >= 2
 	}
 
 	desktop := desktopDir()
-	_, errCN := os.Stat(filepath.Join(desktop, "守望先锋-国服（ReFS）.lnk"))
-	_, errGL := os.Stat(filepath.Join(desktop, "守望先锋-国际服（ReFS）.lnk"))
-	st.ShortcutsReady = errCN == nil && errGL == nil
+	_, errCNReFS := os.Stat(filepath.Join(desktop, "守望先锋-国服（ReFS）.lnk"))
+	_, errGLReFS := os.Stat(filepath.Join(desktop, "守望先锋-国际服（ReFS）.lnk"))
+	_, errCNDiff := os.Stat(filepath.Join(desktop, "守望先锋-国服（差分VHDX）.lnk"))
+	_, errGLDiff := os.Stat(filepath.Join(desktop, "守望先锋-国际服（差分VHDX）.lnk"))
+	if mode == config.StorageModeDiff {
+		st.ShortcutsReady = (errCNDiff == nil && errGLDiff == nil) || (errCNReFS == nil && errGLReFS == nil)
+	} else {
+		st.ShortcutsReady = errCNReFS == nil && errGLReFS == nil
+	}
 
-	// Step 1: Environment & config ready (if already migrated, source dirs are no longer required)
-	sourcesReady := (pre.CNSourceStatus.Exists && pre.CNSourceStatus.Error == "" && pre.CNSourceStatus.Branch == cfg.CNBranch) &&
-		(pre.GlobalSourceStatus.Exists && pre.GlobalSourceStatus.Error == "" && pre.GlobalSourceStatus.Branch == cfg.GlobalBranch)
-	step1 := pre.DevDriveSupported && pre.LauncherExists && (st.DualMigrated || sourcesReady)
+	// Step 1: Environment & config ready (if already migrated, source dirs are no longer required).
+	// DevDrive is only required when the user explicitly forced StorageMode="refs"; in "auto" or "diff"
+	// mode, Win10 / earlier Win11 automatically uses Differencing VHDX!
+	cnReady := pre.CNSourceStatus.Exists && pre.CNSourceStatus.Error == "" && pre.CNSourceStatus.Branch == cfg.CNBranch
+	glReady := pre.GlobalSourceStatus.Exists && pre.GlobalSourceStatus.Error == "" && pre.GlobalSourceStatus.Branch == cfg.GlobalBranch
+	sourcesReady := cnReady || glReady
+	storageEnvOk := pre.DevDriveSupported || cfg.EffectiveStorageModePref() != config.StorageModeReFS
+	step1 := storageEnvOk && pre.MountHostIsNTFS && pre.LauncherExists && (st.DualMigrated || sourcesReady)
 	step2 := st.VHDXReady
 	step3 := st.DualMigrated
 	step4 := pre.ProductDBOk
@@ -224,25 +259,71 @@ func GetInstallWizardState(cfg config.Config) InstallWizardState {
 	return st
 }
 
-// DismountVHDX safely dismounts Overwatch-ReFS.vhdx via elevated PowerShell (UAC RunAs).
+func existingManagedVHDXPaths(cfg config.Config) []string {
+	// Order children before parent so dismount/delete works cleanly
+	candidates := []string{
+		cfg.CNVHDXPath(),
+		cfg.GlobalVHDXPath(),
+		cfg.BaseVHDXPath(),
+		cfg.VHDXPath(),
+	}
+	var out []string
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// DismountVHDX safely removes the NTFS folder access path and dismounts all managed VHDX files (ReFS or Differencing) via UAC RunAs.
 func DismountVHDX(cfg config.Config, logFn func(string)) error {
-	vhdx := cfg.VHDXPath()
-	if _, err := os.Stat(vhdx); err != nil {
-		return fmt.Errorf("未找到虚拟磁盘文件：%s", vhdx)
+	return dismountVHDXInternal(cfg, false, logFn)
+}
+
+func dismountVHDXInternal(cfg config.Config, alsoRemoveAutoMount bool, logFn func(string)) error {
+	vhdxFiles := existingManagedVHDXPaths(cfg)
+	if len(vhdxFiles) == 0 {
+		return fmt.Errorf("未找到任何受管虚拟磁盘文件：%s", cfg.RuntimeDir)
 	}
 	if err := waitUntilIdleFn(cfg.AutoCloseBattleNet, 45*time.Second, logFn); err != nil {
 		return err
 	}
+	mountDir := cfg.EffectiveMountDir()
 
+	var quotedPaths []string
+	for _, p := range vhdxFiles {
+		quotedPaths = append(quotedPaths, "'"+escapePS(p)+"'")
+	}
+
+	removeTaskBlock := ""
+	if alsoRemoveAutoMount {
+		removeTaskBlock = fmt.Sprintf(`$amTask = Get-ScheduledTask -TaskName '%s' -ErrorAction SilentlyContinue
+if ($amTask) {
+  Unregister-ScheduledTask -TaskName '%s' -Confirm:$false
+}
+`, escapePS(AutoMountTaskName), escapePS(AutoMountTaskName))
+	}
+
+	dpFile := filepath.Join(os.TempDir(), fmt.Sprintf("ow-dismount-dp-%d.txt", time.Now().UnixNano()))
 	script := fmt.Sprintf(`$ErrorActionPreference='Stop'
-$vhd='%s'
-if(!(Test-Path -LiteralPath $vhd -PathType Leaf)){exit 0}
-$img=Get-DiskImage -ImagePath $vhd
-if($img.Attached){
-  Dismount-DiskImage -ImagePath $vhd | Out-Null
+%s
+$vhds=@(%s)
+$mountDir='%s'
+$label='%s'
+$dpFile='%s'
+$normMount=$mountDir.TrimEnd('\')
+%sforeach($vhd in $vhds){
+  Detach-OverwatchVHDX -VhdPath $vhd -MountDir $normMount -ExpectedLabel $label -DiskPartScript $dpFile
+}
+if(Test-Path -LiteralPath $normMount -PathType Container){
+  $item=Get-Item -LiteralPath $normMount -Force
+  if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){
+    & (Join-Path $env:WINDIR 'System32\mountvol.exe') $normMount /D 2>$null | Out-Null
+  }
 }
 exit 0
-`, escapePS(vhdx))
+`, psMountHelpers, strings.Join(quotedPaths, ","), escapePS(mountDir), escapePS(cfg.VolumeLabel), escapePS(dpFile), removeTaskBlock)
 
 	tmpScript := filepath.Join(os.TempDir(), fmt.Sprintf("ow-dismount-%d.ps1", time.Now().UnixNano()))
 	if err := os.WriteFile(tmpScript, []byte(script), 0o600); err != nil {
@@ -250,38 +331,62 @@ exit 0
 	}
 	defer os.Remove(tmpScript)
 
-	logFn("等待 Windows UAC 确认安全卸载 ReFS 虚拟磁盘…")
+	if alsoRemoveAutoMount {
+		logFn("等待 Windows UAC 确认移除开机自动挂载任务并安全卸载 VHDX 文件夹…")
+	} else {
+		logFn("等待 Windows UAC 确认安全卸载 VHDX 文件夹…")
+	}
 	code, err := runElevatedPowerShellFn(tmpScript, nil, true)
 	if err != nil {
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("卸载 ReFS 虚拟磁盘失败（退出码 %d），请确认没有程序占用 %s", code, cfg.DriveRoot())
+		return fmt.Errorf("卸载 VHDX 文件夹失败（退出码 %d），请确认没有程序占用 %s", code, mountDir)
 	}
-	vol := getVolumeInfoFn(cfg.DriveRoot())
-	if vol.Ready && strings.EqualFold(vol.FileSystem, "ReFS") && vol.VolumeLabel == cfg.VolumeLabel {
-		return fmt.Errorf("虚拟磁盘似乎仍处于挂载状态（%s），请关闭占用窗口后重试", cfg.DriveRoot())
+	vol := getVolumeInfoFn(cfg.MountRoot())
+	if vol.Ready && (strings.EqualFold(vol.FileSystem, "ReFS") || strings.EqualFold(vol.FileSystem, "NTFS")) && vol.VolumeLabel == cfg.VolumeLabel {
+		return fmt.Errorf("VHDX 文件夹似乎仍处于挂载状态（%s），请关闭占用窗口后重试", mountDir)
 	}
-	logFn("已安全卸载 ReFS 虚拟磁盘：" + vhdx)
+	logFn("已安全卸载 VHDX 文件夹：" + mountDir)
 	return nil
 }
 
 // GetUninstallPreview collects all removable items managed by this tool for user review.
 func GetUninstallPreview(cfg config.Config) UninstallPreview {
+	mode := DetectedStorageMode(cfg)
+	if mode == "" {
+		mode = cfg.EffectiveStorageModePref()
+	}
+	vhdxFiles := existingManagedVHDXPaths(cfg)
+	var totalSize int64
+	for _, f := range vhdxFiles {
+		if fi, err := os.Stat(f); err == nil && !fi.IsDir() {
+			totalSize += fi.Size()
+		}
+	}
+	primaryPath := cfg.VHDXPath()
+	if mode == config.StorageModeDiff {
+		primaryPath = cfg.BaseVHDXPath()
+	}
+
 	p := UninstallPreview{
-		Shortcuts:    FindManagedShortcuts(),
-		VHDXPath:     cfg.VHDXPath(),
-		DriveRoot:    cfg.DriveRoot(),
-		ConfigDir:    filepath.Dir(config.DefaultConfigPath()),
-		SnapshotRoot: cfg.EffectiveSnapshotRoot(),
+		StorageMode:      mode,
+		Shortcuts:        FindManagedShortcuts(),
+		VHDXPath:         primaryPath,
+		VHDXFiles:        vhdxFiles,
+		VHDXExists:       len(vhdxFiles) > 0,
+		VHDXSizeBytes:    totalSize,
+		MountDir:         cfg.EffectiveMountDir(),
+		AutoMountEnabled: getAutoMountStatusFn(config.DefaultConfigPath()).Enabled,
+		ConfigDir:        filepath.Dir(config.DefaultConfigPath()),
+		SnapshotRoot:     cfg.EffectiveSnapshotRoot(),
 	}
-	if fi, err := os.Stat(p.VHDXPath); err == nil && !fi.IsDir() {
-		p.VHDXExists = true
-		p.VHDXSizeBytes = fi.Size()
+	if p.VHDXFiles == nil {
+		p.VHDXFiles = []string{}
 	}
-	vol := getVolumeInfoFn(cfg.DriveRoot())
-	if vol.Ready && strings.EqualFold(vol.FileSystem, "ReFS") && vol.VolumeLabel == cfg.VolumeLabel {
-		p.DriveMounted = true
+	vol := getVolumeInfoFn(cfg.MountRoot())
+	if vol.Ready && (strings.EqualFold(vol.FileSystem, "ReFS") || strings.EqualFold(vol.FileSystem, "NTFS")) && vol.VolumeLabel == cfg.VolumeLabel {
+		p.Mounted = true
 	}
 	if fi, err := os.Stat(p.ConfigDir); err == nil && fi.IsDir() {
 		p.ConfigDirExists = true
@@ -313,7 +418,7 @@ func RunUninstall(cfg config.Config, opts UninstallOptions, logFn func(string)) 
 		SkippedItems: []string{},
 		Errors:       []string{},
 	}
-	if !opts.RemoveShortcuts && !opts.DismountVHDX && !opts.DeleteVHDX && !opts.RemoveSnapshots && !opts.RemoveConfig {
+	if !opts.RemoveShortcuts && !opts.RemoveAutoMount && !opts.DismountVHDX && !opts.DeleteVHDX && !opts.RemoveSnapshots && !opts.RemoveConfig {
 		res.Message = "未选择任何卸载项"
 		return res, fmt.Errorf("请至少勾选一项要清理或卸载的内容")
 	}
@@ -336,25 +441,43 @@ func RunUninstall(cfg config.Config, opts UninstallOptions, logFn func(string)) 
 		}
 	}
 
-	// 2. Dismount VHDX (required whenever DeleteVHDX is also selected)
+	// 2. Dismount VHDX (required whenever DeleteVHDX is also selected) + optionally remove AutoMount task in the SAME UAC call
 	needDismount := opts.DismountVHDX || opts.DeleteVHDX
-	vhdxPath := cfg.VHDXPath()
-	_, vhdxErr := os.Stat(vhdxPath)
-	vhdxExists := vhdxErr == nil
+	vhdxFiles := existingManagedVHDXPaths(cfg)
+	vhdxExists := len(vhdxFiles) > 0
+	autoMountHandledInDismount := false
 
 	dismountOk := true
 	if needDismount {
 		if !vhdxExists {
-			res.SkippedItems = append(res.SkippedItems, "ReFS 虚拟磁盘（文件不存在）")
+			res.SkippedItems = append(res.SkippedItems, "虚拟磁盘 VHDX（文件不存在）")
 		} else {
-			if err := DismountVHDX(cfg, logFn); err != nil {
+			combineTask := opts.RemoveAutoMount
+			if err := dismountVHDXInternal(cfg, combineTask, logFn); err != nil {
 				dismountOk = false
-				msg := "卸载 ReFS 虚拟磁盘失败：" + err.Error()
+				msg := "卸载 VHDX 文件夹失败：" + err.Error()
 				res.Errors = append(res.Errors, msg)
 				logFn(msg)
 			} else {
-				res.RemovedItems = append(res.RemovedItems, "已卸载 ReFS 虚拟磁盘："+cfg.DriveRoot())
+				res.RemovedItems = append(res.RemovedItems, "已卸载 VHDX 文件夹："+cfg.EffectiveMountDir())
+				if combineTask {
+					autoMountHandledInDismount = true
+					res.RemovedItems = append(res.RemovedItems, "已移除开机自动挂载计划任务："+AutoMountTaskName)
+				}
 			}
+		}
+	}
+
+	// 2b. Standalone AutoMount task removal when not already merged into DismountVHDX
+	if opts.RemoveAutoMount && !autoMountHandledInDismount {
+		if !getAutoMountStatusFn(config.DefaultConfigPath()).Enabled {
+			res.SkippedItems = append(res.SkippedItems, "开机自动挂载计划任务（未开启）")
+		} else if err := DisableAutoMountTask(logFn); err != nil {
+			msg := "移除开机自动挂载计划任务失败：" + err.Error()
+			res.Errors = append(res.Errors, msg)
+			logFn(msg)
+		} else {
+			res.RemovedItems = append(res.RemovedItems, "已移除开机自动挂载计划任务："+AutoMountTaskName)
 		}
 	}
 
@@ -363,20 +486,43 @@ func RunUninstall(cfg config.Config, opts UninstallOptions, logFn func(string)) 
 		if !vhdxExists {
 			res.SkippedItems = append(res.SkippedItems, "删除 VHDX（文件不存在）")
 		} else if !dismountOk {
-			msg := "由于虚拟磁盘卸载未成功，已跳过删除 VHDX 文件以防数据损坏"
+			msg := "由于 VHDX 文件夹卸载未成功，已跳过删除 VHDX 文件以防数据损坏"
 			res.Errors = append(res.Errors, msg)
 			logFn(msg)
 		} else {
-			if err := os.Remove(vhdxPath); err != nil {
-				msg := fmt.Sprintf("删除 VHDX 文件失败 (%s): %v", vhdxPath, err)
-				res.Errors = append(res.Errors, msg)
-				logFn(msg)
-			} else {
-				res.RemovedItems = append(res.RemovedItems, "已删除 VHDX："+vhdxPath)
-				logFn("已删除 ReFS 虚拟磁盘文件：" + vhdxPath)
-				dpFile := filepath.Join(cfg.RuntimeDir, "create-vhd-diskpart.txt")
-				if _, err := os.Stat(dpFile); err == nil {
-					_ = os.Remove(dpFile)
+			allRemoved := true
+			for _, vhdxPath := range vhdxFiles {
+				// Clear Read-Only attribute (e.g. Overwatch-Base.vhdx) before os.Remove on Windows
+				_ = os.Chmod(vhdxPath, 0o666)
+				if err := os.Remove(vhdxPath); err != nil {
+					allRemoved = false
+					msg := fmt.Sprintf("删除 VHDX 文件失败 (%s): %v", vhdxPath, err)
+					res.Errors = append(res.Errors, msg)
+					logFn(msg)
+				} else {
+					res.RemovedItems = append(res.RemovedItems, "已删除 VHDX："+vhdxPath)
+					logFn("已删除 VHDX 文件：" + vhdxPath)
+				}
+			}
+			if allRemoved {
+				for _, aux := range []string{
+					filepath.Join(cfg.RuntimeDir, "create-vhd-diskpart.txt"),
+					filepath.Join(cfg.RuntimeDir, "create-diff-diskpart.txt"),
+					cfg.DiffStatePath(),
+					cfg.PendingInitStatePath(),
+				} {
+					if _, err := os.Stat(aux); err == nil {
+						_ = os.Remove(aux)
+					}
+				}
+				// Remove mount directory only if it is no longer a reparse point and is completely empty
+				mountDir := cfg.EffectiveMountDir()
+				if fi, err := os.Stat(mountDir); err == nil && fi.IsDir() {
+					if rp, rpErr := IsReparsePoint(mountDir); rpErr == nil && !rp {
+						if entries, rdErr := os.ReadDir(mountDir); rdErr == nil && len(entries) == 0 {
+							_ = os.Remove(mountDir)
+						}
+					}
 				}
 			}
 		}

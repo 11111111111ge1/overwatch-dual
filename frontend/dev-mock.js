@@ -33,8 +33,9 @@
 
   function makeBaseState(scenario) {
     const cfg = {
+      storageMode: "auto",
       runtimeDir: "C:\\Overwatch-Dual-ReFS",
-      driveLetter: "R",
+      mountDir: "C:\\Overwatch-Dual-ReFS\\Mount",
       volumeLabel: "Overwatch-ReFS",
       capacityGiB: 200,
       cnSource: "D:\\Games\\Overwatch-CN",
@@ -47,7 +48,8 @@
       enableAccountSwitch: true,
       enableAuthSnapshot: true,
       autoCloseBattleNet: true,
-      autoDedupOnSeasonUpdate: false,
+      autoDedupOnSeasonUpdate: true,
+      streamerMode: false,
       debugMode: false,
       lastDedupSeason: "2.25",
       lastDedupTime: "2026-12-10T12:00:00Z",
@@ -63,6 +65,12 @@
     const state = {
       scenario,
       cfg,
+      windowsVersion: "10.0.26100.0 (Windows 11 Mock)",
+      devDriveSupported: true,
+      deployedStorageMode: "refs", // "refs" | "diff" | ""
+      diffBaseSizeBytes: 0,
+      diffCNSizeBytes: 0,
+      diffGlobalSizeBytes: 0,
       startupMode: { region: "", account: "", regionCode: "", noLaunch: false },
       vhdxExists: true,
       vhdxSizeBytes: Math.round(74.2 * GiB),
@@ -74,12 +82,14 @@
       dualMigrated: true,
       productDBRegistered: true,
       shortcutsReady: true,
+      autoMountEnabled: false,
+      isElevated: false,
       currentAccount: "13800138000",
       selectedRegion: "CN",
       runningProcesses: [],
       accounts: [
         { account: "13800138000", region: "CN", note: "国服大号", hasSnapshot: true, snapshotValueCount: 3, snapshotUpdatedUtc: "2026-12-24T06:30:00Z" },
-        { account: "player@example.com", region: "TW", note: "台服主号", hasSnapshot: true, snapshotValueCount: 4, snapshotUpdatedUtc: "2026-12-24T05:15:00Z" },
+        { account: "player@example.com", region: "TW", note: "亚服主号", hasSnapshot: true, snapshotValueCount: 4, snapshotUpdatedUtc: "2026-12-24T05:15:00Z" },
         { account: "player@example.com", region: "KR", note: "韩服小号", hasSnapshot: true, snapshotValueCount: 2, snapshotUpdatedUtc: "2026-12-23T14:20:00Z" },
         { account: "us_alt@example.com", region: "US", note: "美服组排", hasSnapshot: false, snapshotValueCount: 0, snapshotUpdatedUtc: "" },
       ],
@@ -91,6 +101,32 @@
       state.currentAccount = "player@example.com";
       state.selectedRegion = "TW";
     } else if (scenario === "fresh_install") {
+      state.deployedStorageMode = "";
+      state.vhdxExists = false;
+      state.vhdxSizeBytes = 0;
+      state.driveMounted = false;
+      state.activeMode = "Unknown";
+      state.dualMigrated = false;
+      state.productDBRegistered = false;
+      state.shortcutsReady = false;
+      state.cfg.cnSource = "";
+      state.cfg.globalSource = "";
+      state.accounts = [];
+    } else if (scenario === "win10_diff_ready") {
+      state.windowsVersion = "10.0.19045.0 (Windows 10 22H2 Mock)";
+      state.devDriveSupported = false;
+      state.deployedStorageMode = "diff";
+      state.diffBaseSizeBytes = Math.round(64.5 * GiB);
+      state.diffCNSizeBytes = Math.round(0.35 * GiB);
+      state.diffGlobalSizeBytes = Math.round(4.85 * GiB);
+      state.vhdxSizeBytes = state.diffBaseSizeBytes + state.diffCNSizeBytes + state.diffGlobalSizeBytes;
+      state.driveMounted = true;
+      state.activeMode = "CN";
+      state.dualMigrated = true;
+    } else if (scenario === "win10_diff_fresh") {
+      state.windowsVersion = "10.0.19045.0 (Windows 10 22H2 Mock)";
+      state.devDriveSupported = false;
+      state.deployedStorageMode = "";
       state.vhdxExists = false;
       state.vhdxSizeBytes = 0;
       state.driveMounted = false;
@@ -139,23 +175,53 @@
     return m ? m[1] : "";
   }
 
+  function effectiveMountDir(cfg) {
+    const m = String(cfg.mountDir || "").trim().replace(/[\\/]+$/, "");
+    if (m) return m;
+    const r = String(cfg.runtimeDir || "").trim().replace(/[\\/]+$/, "");
+    return r ? `${r}\\Mount` : "C:\\Overwatch-Dual-ReFS\\Mount";
+  }
+
+  function effectiveStorageMode() {
+    if (st.deployedStorageMode) return st.deployedStorageMode;
+    const pref = (st.cfg.storageMode || "auto").toLowerCase();
+    if (pref === "refs" || pref === "diff") return pref;
+    return st.devDriveSupported ? "refs" : "diff";
+  }
+
+  function buildDiffInfo() {
+    const isDiff = st.deployedStorageMode === "diff";
+    return {
+      baseExists: isDiff && st.vhdxExists,
+      baseSizeBytes: isDiff ? st.diffBaseSizeBytes : 0,
+      cnExists: isDiff && st.dualMigrated,
+      cnSizeBytes: isDiff && st.dualMigrated ? st.diffCNSizeBytes : 0,
+      globalExists: isDiff && st.dualMigrated,
+      globalSizeBytes: isDiff && st.dualMigrated ? st.diffGlobalSizeBytes : 0,
+      totalSizeBytes: isDiff ? st.vhdxSizeBytes : 0,
+      stateExists: isDiff && st.dualMigrated,
+    };
+  }
+
   function buildStatus() {
     const cfg = st.cfg;
-    const driveRoot = `${cfg.driveLetter || "R"}:\\`;
+    const mountDir = effectiveMountDir(cfg);
+    const mode = effectiveStorageMode();
+    const isDiff = mode === "diff";
     const activeBranch = st.activeMode === "CN" ? cfg.cnBranch : st.activeMode === "Global" ? cfg.globalBranch : "";
     const activeVer = st.activeMode === "CN" ? st.cnVersion : st.activeMode === "Global" ? st.globalVersion : "";
 
     const activeFolder = st.driveMounted && st.dualMigrated
-      ? { path: driveRoot + "Overwatch", exists: true, branch: activeBranch, version: activeVer, error: "" }
-      : { path: driveRoot + "Overwatch", exists: false, branch: "", version: "", error: "" };
+      ? { path: mountDir + "\\Overwatch", exists: true, branch: activeBranch, version: activeVer, error: "" }
+      : { path: mountDir + "\\Overwatch", exists: false, branch: "", version: "", error: "" };
 
-    const cnFolder = st.driveMounted && st.dualMigrated && st.activeMode === "Global"
-      ? { path: driveRoot + "Overwatch-CN", exists: true, branch: cfg.cnBranch, version: st.cnVersion, error: "" }
-      : { path: driveRoot + "Overwatch-CN", exists: false, branch: "", version: "", error: "" };
+    const cnFolder = !isDiff && st.driveMounted && st.dualMigrated && st.activeMode === "Global"
+      ? { path: mountDir + "\\Overwatch-CN", exists: true, branch: cfg.cnBranch, version: st.cnVersion, error: "" }
+      : { path: mountDir + "\\Overwatch-CN", exists: false, branch: "", version: "", error: "" };
 
-    const globalFolder = st.driveMounted && st.dualMigrated && st.activeMode === "CN"
-      ? { path: driveRoot + "Overwatch-Global", exists: true, branch: cfg.globalBranch, version: st.globalVersion, error: "" }
-      : { path: driveRoot + "Overwatch-Global", exists: false, branch: "", version: "", error: "" };
+    const globalFolder = !isDiff && st.driveMounted && st.dualMigrated && st.activeMode === "CN"
+      ? { path: mountDir + "\\Overwatch-Global", exists: true, branch: cfg.globalBranch, version: st.globalVersion, error: "" }
+      : { path: mountDir + "\\Overwatch-Global", exists: false, branch: "", version: "", error: "" };
 
     const snapshots = st.accounts
       .filter((a) => a.hasSnapshot)
@@ -188,16 +254,21 @@
 
     const cnSeason = extractSeason(st.cnVersion);
     const globalSeason = extractSeason(st.globalVersion);
-    const needsDedup = st.driveMounted && st.dualMigrated && cnSeason && cnSeason === globalSeason && cfg.lastDedupSeason !== cnSeason;
+    const needsDedup = !isDiff && st.driveMounted && st.dualMigrated && cnSeason && cnSeason === globalSeason && cfg.lastDedupSeason !== cnSeason;
 
     return {
       configPath: "C:\\Users\\MockUser\\AppData\\Local\\OverwatchDualRefs\\config.json (Mock)",
+      storageMode: st.deployedStorageMode || cfg.storageMode || "auto",
       vhdxExists: st.vhdxExists,
       vhdxSizeBytes: st.vhdxSizeBytes,
+      hostFreeBytes: Math.round(286.4 * GiB),
+      diffVHDX: buildDiffInfo(),
+      dualMigrated: st.dualMigrated,
       volume: {
         ready: st.driveMounted,
-        driveRoot,
-        fileSystem: st.driveMounted ? "ReFS" : "",
+        mountPath: mountDir,
+        volumeGuid: st.driveMounted ? "\\\\?\\Volume{mock-folder-guid}\\" : "",
+        fileSystem: st.driveMounted ? (isDiff ? "NTFS" : "ReFS") : "",
         volumeLabel: st.driveMounted ? cfg.volumeLabel : "",
         totalBytes: cfg.capacityGiB * GiB,
         freeBytes: st.driveMounted ? st.driveFreeBytes : 0,
@@ -221,7 +292,8 @@
       snapshots,
       snapshotRoot: cfg.snapshotRoot || "C:\\Users\\MockUser\\AppData\\Local\\OverwatchDualRefs\\Snapshots",
       seasonDedup: {
-        ready: st.driveMounted && st.dualMigrated,
+        storageMode: mode,
+        ready: !isDiff && st.driveMounted && st.dualMigrated,
         cnVersion: st.cnVersion,
         globalVersion: st.globalVersion,
         cnSeason,
@@ -230,11 +302,25 @@
         lastDedupTime: cfg.lastDedupTime,
         lastDedupBytes: cfg.lastDedupBytes,
         needsDedup,
-        message: !st.driveMounted || !st.dualMigrated
-          ? "虚拟盘未就绪或尚未完成双服部署"
+        message: isDiff
+          ? "当前为差分 VHDX 模式（NTFS 父子盘共享基线块），无需也不适用 ReFS 卷内块克隆去重"
+          : !st.driveMounted || !st.dualMigrated
+          ? "VHDX 文件夹未挂载或尚未完成双服部署"
           : needsDedup
           ? `检测到新赛季 ${cnSeason} 已双服同步，建议执行块克隆去重以释放重复空间`
           : `当前赛季 ${cnSeason} 已完成去重校验`,
+      },
+      isElevated: !!st.isElevated,
+      autoMount: {
+        taskName: "OverwatchDualAutoMount",
+        enabled: !!st.autoMountEnabled,
+        state: st.autoMountEnabled ? "Ready" : "",
+        exePath: st.autoMountEnabled ? "C:\\Users\\MockUser\\OverwatchDualManager.exe" : "",
+        currentExePath: "C:\\Users\\MockUser\\OverwatchDualManager.exe",
+        configPath: st.autoMountEnabled ? "C:\\Users\\MockUser\\AppData\\Local\\OverwatchDualRefs\\config.json" : "",
+        exeMatches: !!st.autoMountEnabled,
+        configMatches: !!st.autoMountEnabled,
+        needsUpdate: false,
       },
       busy: false,
     };
@@ -242,17 +328,29 @@
 
   function buildPreflight() {
     const cfg = st.cfg;
+    const mountDir = effectiveMountDir(cfg);
+    const mode = effectiveStorageMode();
+    const isDiff = mode === "diff";
     return {
-      windowsVersion: "10.0.26100.0 (Windows 11 Mock)",
-      devDriveSupported: true,
+      windowsVersion: st.windowsVersion,
+      devDriveSupported: st.devDriveSupported,
+      diffVHDXSupported: true,
+      storageModePref: cfg.storageMode || "auto",
+      detectedStorageMode: st.deployedStorageMode,
+      effectiveStorageMode: mode,
       vhdxExists: st.vhdxExists,
       vhdxSizeBytes: st.vhdxSizeBytes,
-      driveReady: st.driveMounted,
-      driveFileSystem: st.driveMounted ? "ReFS" : "",
-      driveLabel: st.driveMounted ? cfg.volumeLabel : "",
-      driveFreeBytes: st.driveMounted ? st.driveFreeBytes : 0,
+      diffVHDX: buildDiffInfo(),
+      mountDir,
+      mountHostFS: "NTFS",
+      mountHostIsNTFS: true,
+      mountReady: st.driveMounted,
+      mountFileSystem: st.driveMounted ? (isDiff ? "NTFS" : "ReFS") : "",
+      mountLabel: st.driveMounted ? cfg.volumeLabel : "",
+      mountFreeBytes: st.driveMounted ? st.driveFreeBytes : 0,
       hostFreeBytes: Math.round(286.4 * GiB),
       launcherExists: !!cfg.launcher,
+      productDBExists: true,
       productDBOk: st.productDBRegistered,
       cnSourceStatus: cfg.cnSource
         ? { path: cfg.cnSource, exists: true, branch: cfg.cnBranch, version: st.cnVersion, error: "" }
@@ -266,7 +364,8 @@
   function buildWizardState() {
     const pre = buildPreflight();
     const sys = buildStatus();
-    const step1 = !!st.cfg.runtimeDir && !!st.cfg.launcher && (st.dualMigrated || (pre.cnSourceStatus.exists && pre.globalSourceStatus.exists));
+    const storageOk = pre.devDriveSupported || (pre.storageModePref !== "refs");
+    const step1 = storageOk && !!st.cfg.runtimeDir && !!pre.mountHostIsNTFS && !!st.cfg.launcher && (st.dualMigrated || (pre.cnSourceStatus.exists && pre.globalSourceStatus.exists));
     const step2 = st.vhdxExists && st.driveMounted;
     const step3 = st.dualMigrated;
     const step4 = st.productDBRegistered;
@@ -275,6 +374,7 @@
     const firstTodo = stepsDone.findIndex((x) => !x);
     return {
       preflight: pre,
+      storageMode: pre.effectiveStorageMode,
       detectedLauncher: "C:\\Program Files (x86)\\Battle.net\\Battle.net Launcher.exe",
       detectedCNSource: "D:\\Games\\Overwatch-CN",
       detectedGlobalSource: "D:\\Games\\Overwatch-Global",
@@ -292,15 +392,29 @@
 
   function buildUninstallPreview() {
     const cfg = st.cfg;
+    const mode = effectiveStorageMode();
+    const isDiff = mode === "diff";
+    const vhdxFiles = !st.vhdxExists
+      ? []
+      : isDiff
+      ? (st.dualMigrated
+          ? [`${cfg.runtimeDir}\\Overwatch-CN.vhdx`, `${cfg.runtimeDir}\\Overwatch-Global.vhdx`, `${cfg.runtimeDir}\\Overwatch-Base.vhdx`]
+          : [`${cfg.runtimeDir}\\Overwatch-Base.vhdx`])
+      : [`${cfg.runtimeDir}\\Overwatch-ReFS.vhdx`];
     return {
+      storageMode: mode,
       shortcuts: st.shortcutsReady
-        ? ["C:\\Users\\MockUser\\Desktop\\守望先锋-国服（ReFS）.lnk", "C:\\Users\\MockUser\\Desktop\\守望先锋-国际服（ReFS）.lnk"]
+        ? (isDiff
+            ? ["C:\\Users\\MockUser\\Desktop\\守望先锋-国服（差分VHDX）.lnk", "C:\\Users\\MockUser\\Desktop\\守望先锋-国际服（差分VHDX）.lnk"]
+            : ["C:\\Users\\MockUser\\Desktop\\守望先锋-国服（ReFS）.lnk", "C:\\Users\\MockUser\\Desktop\\守望先锋-国际服（ReFS）.lnk"])
         : [],
-      vhdxPath: `${cfg.runtimeDir}\\Overwatch-ReFS.vhdx`,
+      vhdxPath: isDiff ? `${cfg.runtimeDir}\\Overwatch-Base.vhdx` : `${cfg.runtimeDir}\\Overwatch-ReFS.vhdx`,
+      vhdxFiles,
       vhdxExists: st.vhdxExists,
       vhdxSizeBytes: st.vhdxSizeBytes,
-      driveMounted: st.driveMounted,
-      driveRoot: `${cfg.driveLetter || "R"}:\\`,
+      mounted: st.driveMounted,
+      mountDir: effectiveMountDir(cfg),
+      autoMountEnabled: !!st.autoMountEnabled,
       configDir: "C:\\Users\\MockUser\\AppData\\Local\\OverwatchDualRefs",
       configDirExists: true,
       snapshotRoot: "C:\\Users\\MockUser\\AppData\\Local\\OverwatchDualRefs\\Snapshots",
@@ -332,6 +446,10 @@
       st.cfg.debugMode = !!enabled;
       return { success: true, message: "Debug 模式已更新" };
     },
+    async SetStreamerMode(enabled) {
+      st.cfg.streamerMode = !!enabled;
+      return { success: true, message: "主播模式已更新" };
+    },
     async GetGameProcessStatus() {
       const names = [...new Set(st.runningProcesses.map((p) => p.name))];
       return {
@@ -362,6 +480,16 @@
       emitLog("ok", msg);
       return { success: true, message: msg };
     },
+    async DeduplicateSeasonFilesAuto() {
+      emitLog("info", "[Mock] 正在扫描国服与国际服目录文件哈希…");
+      await sleep(500);
+      st.cfg.lastDedupSeason = extractSeason(st.cnVersion) || "2.26";
+      st.cfg.lastDedupTime = new Date().toISOString();
+      st.cfg.lastDedupBytes = Math.round(51.4 * GiB);
+      const msg = `[Mock] 去重完成：重新块克隆 142 个完全相同文件（51.40 GiB），已记录赛季 ${st.cfg.lastDedupSeason}`;
+      emitLog("info", msg);
+      return { success: true, message: msg };
+    },
     async AddAccount(account, regionCode, note) {
       const reg = String(regionCode || "CN").toUpperCase();
       const acc = String(account || "").trim();
@@ -378,6 +506,19 @@
       st.accounts = st.accounts.filter((a) => !(a.account.toLowerCase() === account.toLowerCase() && a.region === reg));
       emitLog("info", `[Mock] 已移除账号：${account} [${reg}]${deleteSnapshot ? "（含快照）" : ""}`);
       return { success: true, message: `已移除账号：${account} [${reg}]` };
+    },
+    async UpdateAccountNote(account, regionCode, note) {
+      const reg = String(regionCode || "").toUpperCase();
+      const found = st.accounts.find((a) => a.account.toLowerCase() === String(account || "").toLowerCase() && a.region === reg);
+      if (!found) {
+        return { success: false, message: `未找到账号：${account} [${reg}]` };
+      }
+      found.note = String(note || "").trim();
+      const msg = found.note
+        ? `[Mock] 已更新备注：${account} [${reg}] → ${found.note}`
+        : `[Mock] 已清空备注：${account} [${reg}]`;
+      emitLog("ok", msg);
+      return { success: true, message: msg };
     },
     async SetDefaultAccount(account, regionCode) {
       const reg = String(regionCode || "CN").toUpperCase();
@@ -402,12 +543,21 @@
       await sleep(450);
       if (!st.driveMounted) {
         st.driveMounted = true;
-        emitLog("info", "[Mock] 自动挂载 ReFS 虚拟盘完成");
+        emitLog("info", "[Mock] 自动挂载 ReFS VHDX 文件夹完成");
       }
       st.dualMigrated = true;
       st.activeMode = gv;
       st.currentAccount = account;
       st.selectedRegion = reg;
+      if (account) {
+        if (gv === "CN") {
+          st.cfg.cnAccount = account;
+          st.cfg.cnRegion = "CN";
+        } else {
+          st.cfg.globalAccount = account;
+          st.cfg.globalRegion = reg;
+        }
+      }
       emitLog("ok", `[Mock] 已切换到 ${account} [${reg}]！`);
       return { success: true, message: `已切换到 ${account} [${reg}]` };
     },
@@ -486,24 +636,50 @@
       await sleep(400);
       st.vhdxExists = true;
       st.driveMounted = true;
-      emitLog("ok", "[Mock] ReFS 虚拟盘挂载完成。");
-      return { success: true, message: "ReFS 虚拟盘挂载完成" };
+      emitLog("ok", "[Mock] ReFS VHDX 文件夹挂载完成。");
+      return { success: true, message: "ReFS VHDX 文件夹挂载完成" };
     },
     async CreateVHDX() {
       await sleep(500);
+      const mode = effectiveStorageMode();
+      st.deployedStorageMode = mode;
       st.vhdxExists = true;
-      st.vhdxSizeBytes = Math.round(1.2 * GiB);
       st.driveMounted = true;
-      emitLog("ok", "[Mock] 新建 ReFS Dev Drive 虚拟磁盘完成。");
-      return { success: true, message: "新建 ReFS 虚拟磁盘完成" };
+      if (mode === "diff") {
+        st.diffBaseSizeBytes = Math.round(0.2 * GiB);
+        st.vhdxSizeBytes = st.diffBaseSizeBytes;
+        emitLog("ok", "[Mock] 新建并挂载差分基线 VHDX（NTFS）文件夹完成。");
+        return { success: true, message: "新建差分基线 VHDX（NTFS）文件夹完成" };
+      }
+      st.vhdxSizeBytes = Math.round(1.2 * GiB);
+      emitLog("ok", "[Mock] 新建并挂载 ReFS Dev Drive VHDX 文件夹完成。");
+      return { success: true, message: "新建 ReFS VHDX 文件夹完成" };
     },
     async TestBlockClone() {
       await sleep(450);
+      if (effectiveStorageMode() === "diff") {
+        const summary = "当前为差分 VHDX 模式（NTFS），挂载目录读写正常，可直接执行双服迁移";
+        emitLog("ok", "[Mock] 存储自检通过：" + summary);
+        return { success: true, message: summary };
+      }
       const summary = "64 MiB 同卷块克隆物理增量 0.00 MiB，1 字节 CoW 写时复制隔离校验通过";
       emitLog("ok", "[Mock] 块克隆自检通过：" + summary);
       return { success: true, message: summary };
     },
     async MigrateDualVersions() {
+      const mode = effectiveStorageMode();
+      if (mode === "diff") {
+        emitLog("info", "[Mock] 正在复制国服到基线盘 → 只读锁定 → 创建国服/国际服双差分盘 → 智能零写入覆盖国际服…");
+        await sleep(700);
+        st.dualMigrated = true;
+        st.activeMode = "Global";
+        st.diffBaseSizeBytes = Math.round(64.5 * GiB);
+        st.diffCNSizeBytes = Math.round(0.05 * GiB);
+        st.diffGlobalSizeBytes = Math.round(4.65 * GiB);
+        st.vhdxSizeBytes = st.diffBaseSizeBytes + st.diffCNSizeBytes + st.diffGlobalSizeBytes;
+        emitLog("ok", "[Mock] 双服差分 VHDX 迁移与校验全部完成！");
+        return { success: true, message: "双服差分 VHDX 迁移与校验完成" };
+      }
       emitLog("info", "[Mock] 正在复制国服源目录 → ReFS 卷内块克隆 → 增量覆盖国际服 → SHA256 全量校验…");
       await sleep(700);
       st.dualMigrated = true;
@@ -528,19 +704,122 @@
     async BrowseFile(title) {
       return window.prompt(`[Mock] ${title}（请输入模拟文件路径）：`, "C:\\Program Files (x86)\\Battle.net\\Battle.net Launcher.exe") || "";
     },
+    async GetAutoMountStatus() {
+      return buildStatus().autoMount;
+    },
+    async EnableAutoMountTask() {
+      await sleep(300);
+      st.autoMountEnabled = true;
+      emitLog("ok", "[Mock] 已开启开机自动挂载计划任务（OverwatchDualAutoMount）");
+      return { success: true, message: "已开启开机自动挂载 VHDX（Mock）" };
+    },
+    async DisableAutoMountTask() {
+      await sleep(300);
+      st.autoMountEnabled = false;
+      emitLog("info", "[Mock] 已关闭开机自动挂载计划任务（OverwatchDualAutoMount）");
+      return { success: true, message: "已关闭开机自动挂载计划任务（Mock）" };
+    },
     async GetInstallWizardState() {
       return buildWizardState();
     },
+    async ListDisks() {
+      const gib = 1024 ** 3;
+      return [
+        {
+          letter: "C:",
+          root: "C:\\",
+          label: "系统",
+          fileSystem: "NTFS",
+          driveType: "fixed",
+          mediaType: "SSD",
+          totalBytes: 512 * gib,
+          freeBytes: 248 * gib,
+          isSystem: true,
+          selectable: true,
+          recommended: false,
+          badge: "",
+          disableReason: "",
+        },
+        {
+          letter: "D:",
+          root: "D:\\",
+          label: "游戏",
+          fileSystem: "NTFS",
+          driveType: "fixed",
+          mediaType: "SSD",
+          totalBytes: 1024 * gib,
+          freeBytes: 620 * gib,
+          isSystem: false,
+          selectable: true,
+          recommended: true,
+          badge: "推荐",
+          disableReason: "",
+        },
+        {
+          letter: "E:",
+          root: "E:\\",
+          label: "仓库",
+          fileSystem: "NTFS",
+          driveType: "fixed",
+          mediaType: "HDD",
+          totalBytes: 2048 * gib,
+          freeBytes: 910 * gib,
+          isSystem: false,
+          selectable: true,
+          recommended: false,
+          badge: "不推荐",
+          disableReason: "",
+        },
+        {
+          letter: "F:",
+          root: "F:\\",
+          label: "NAS",
+          fileSystem: "NTFS",
+          driveType: "remote",
+          mediaType: "REMOTE",
+          totalBytes: 4096 * gib,
+          freeBytes: 1800 * gib,
+          isSystem: false,
+          selectable: false,
+          recommended: false,
+          badge: "不推荐",
+          disableReason: "不支持远程/网络盘",
+        },
+        {
+          letter: "G:",
+          root: "G:\\",
+          label: "资料",
+          fileSystem: "NTFS",
+          driveType: "fixed",
+          mediaType: "SSD",
+          totalBytes: 512 * gib,
+          freeBytes: 120 * gib,
+          isSystem: false,
+          selectable: false,
+          recommended: false,
+          badge: "不可用",
+          disableReason: "可用空间不足 200 GiB",
+        },
+      ];
+    },
+    async DetectGameBranch(dir) {
+      const low = String(dir || "").toLowerCase();
+      if (!low) return { exists: false, branch: "", version: "", error: "目录为空" };
+      if (low.includes("global") || low.includes("intl") || low.includes("kr") || low.includes("tw") || low.includes("us") || low.includes("eu")) {
+        return { exists: true, branch: "kr", version: "2.26.0.1.156318", error: "" };
+      }
+      return { exists: true, branch: "cn", version: "2.26.0.1.156318N", error: "" };
+    },
     async LaunchBattleNet() {
       st.productDBRegistered = true;
-      emitLog("ok", "[Mock] 已启动战网客户端（并模拟已绑定 R:\\Overwatch）");
+      emitLog("ok", `[Mock] 已启动战网客户端（并模拟已绑定 ${effectiveMountDir(st.cfg)}\\Overwatch）`);
       return { success: true, message: "已启动战网客户端" };
     },
     async DismountVHDX() {
       await sleep(300);
       st.driveMounted = false;
-      emitLog("ok", "[Mock] ReFS 虚拟盘已安全卸载。");
-      return { success: true, message: "ReFS 虚拟盘已安全卸载" };
+      emitLog("ok", "[Mock] ReFS VHDX 文件夹已安全卸载。");
+      return { success: true, message: "ReFS VHDX 文件夹已安全卸载" };
     },
     async GetUninstallPreview() {
       return buildUninstallPreview();
@@ -553,9 +832,17 @@
         st.shortcutsReady = false;
         removed.push("桌面快捷方式（2 个）");
       }
+      if (opts.removeAutoMount) {
+        if (st.autoMountEnabled) {
+          st.autoMountEnabled = false;
+          removed.push("开机自动挂载计划任务（OverwatchDualAutoMount）");
+        } else {
+          skipped.push("开机自动挂载计划任务（未开启）");
+        }
+      }
       if (opts.dismountVHDX) {
         st.driveMounted = false;
-        removed.push("安全卸载 ReFS 虚拟磁盘");
+        removed.push("安全卸载 ReFS VHDX 文件夹");
       }
       if (opts.deleteVHDX) {
         st.vhdxExists = false;
@@ -583,6 +870,48 @@
         skippedItems: skipped,
         errors: [],
       };
+    },
+    async GetBuildInfo() {
+      return {
+        version: "v1.0.0-preview",
+        commit: "mock1234",
+        buildDate: "2027-01-01T00:00:00Z",
+        repo: "11111111111ge1/overwatch-dual",
+      };
+    },
+    async CheckForUpdate() {
+      await sleep(250);
+      return {
+        success: true,
+        message: "发现新版本 v1.1.0（当前 v1.0.0-preview）。",
+        currentVersion: "v1.0.0-preview",
+        latestVersion: "v1.1.0",
+        hasUpdate: true,
+        isDevBuild: false,
+        releaseName: "v1.1.0",
+        releaseNotes: "## 更新内容（预览 Mock）\n- 支持 GitHub Releases 自动检查与 SHA-256 安全自更新\n- 支持 VHDX 无盘符文件夹挂载与 Win10 差分 VHDX 降级",
+        releaseUrl: "https://github.com/11111111111ge1/overwatch-dual/releases/tag/v1.1.0",
+        publishedAt: "2027-01-01T00:00:00Z",
+        assetName: "OverwatchDualManager.exe",
+        assetSize: 11800000,
+        downloadUrl: "https://github.com/11111111111ge1/overwatch-dual/releases/download/v1.1.0/OverwatchDualManager.exe",
+        checksumUrl: "https://github.com/11111111111ge1/overwatch-dual/releases/download/v1.1.0/SHA256SUMS.txt",
+        expectedSha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      };
+    },
+    async DownloadAndApplyUpdate() {
+      emit("app:update-progress", { stage: "downloading", percent: 35, message: "正在下载更新… 35%（Mock）" });
+      await sleep(300);
+      emit("app:update-progress", { stage: "downloading", percent: 85, message: "正在下载更新… 85%（Mock）" });
+      await sleep(300);
+      emit("app:update-progress", { stage: "verifying", percent: 100, message: "SHA-256 校验通过（Mock）" });
+      await sleep(250);
+      emitLog("ok", "[Mock] 自动更新流程预览完成（未替换真实文件）");
+      return { success: true, message: "Mock 校验通过（预览模式不退出窗口）" };
+    },
+    async OpenExternalURL(u) {
+      emitLog("info", "[Mock] 打开链接：" + u);
+      return { success: true, message: "Mock 打开链接" };
     },
   };
 
@@ -622,7 +951,7 @@
         backdrop-filter: blur(6px);
       }
       #dev-mock-bar.collapsed > *:not(#dev-mock-toggle) { display: none; }
-      #dev-mock-bar select, #dev-mock-bar button {
+      #dev-mock-bar select, #dev-mock-bar button, #dev-mock-bar a {
         font-size: 11.5px;
         border-radius: 6px;
         border: 1px solid #304561;
@@ -630,8 +959,11 @@
         color: #e8eef7;
         padding: 3px 7px;
         cursor: pointer;
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
       }
-      #dev-mock-bar button:hover { border-color: #00aeff; color: #fff; }
+      #dev-mock-bar button:hover, #dev-mock-bar a:hover { border-color: #00aeff; color: #fff; }
       #dev-mock-bar .mock-tag {
         font-weight: 700;
         color: #00aeff;
@@ -645,9 +977,11 @@
     bar.innerHTML = `
       <span class="mock-tag">UI 预览沙箱</span>
       <select id="dev-mock-scenario" title="切换模拟场景">
-        <option value="ready_cn">双服就绪 (国服活动)</option>
-        <option value="ready_global">双服就绪 (国际服活动)</option>
-        <option value="fresh_install">首次安装 (未部署 ReFS)</option>
+        <option value="ready_cn">双服就绪 (ReFS 国服活动)</option>
+        <option value="ready_global">双服就绪 (ReFS 国际服活动)</option>
+        <option value="win10_diff_ready">Win10 差分 VHDX 就绪 (国服)</option>
+        <option value="win10_diff_fresh">Win10 首次安装 (自动差分 VHDX)</option>
+        <option value="fresh_install">Win11 首次安装 (未部署)</option>
         <option value="vhdx_unmounted">VHDX 已建但未挂载</option>
         <option value="season_dedup">新赛季同步 (待去重)</option>
         <option value="neac_stalled">NeacLoader 卡死 35s</option>
@@ -655,6 +989,7 @@
         <option value="quick_switch">快捷方式启动中</option>
       </select>
       <button id="dev-mock-trigger-stall" title="立即触发 30 秒卡死弹窗">模拟卡死弹窗</button>
+      <a id="dev-mock-open-wizard" href="/install-wizard.html" title="打开独立的安装引导预览页">安装引导页</a>
       <button id="dev-mock-toggle" title="折叠/展开">收起</button>
     `;
     document.body.appendChild(bar);

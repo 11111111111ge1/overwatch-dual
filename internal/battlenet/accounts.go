@@ -39,6 +39,24 @@ func NormalizeRegion(code string) (string, error) {
 	return "", fmt.Errorf("未知战网区服 %q（支持：CN, TW, KR, US, EU）", code)
 }
 
+// RegionLabel returns the Chinese display name for a Battle.net region code.
+func RegionLabel(code string) string {
+	switch strings.ToUpper(strings.TrimSpace(code)) {
+	case "CN":
+		return "国服"
+	case "TW":
+		return "亚服"
+	case "KR":
+		return "韩服"
+	case "US":
+		return "美服"
+	case "EU":
+		return "欧服"
+	default:
+		return strings.TrimSpace(code)
+	}
+}
+
 // GameVersionForRegion maps a Battle.net region code to the ReFS game version ("CN" or "Global").
 func GameVersionForRegion(regionCode string) string {
 	if strings.EqualFold(strings.TrimSpace(regionCode), "CN") {
@@ -158,6 +176,28 @@ func RemoveAccountEntry(entries []AccountEntry, account, regionCode string) ([]A
 		return entries, false, nil
 	}
 	return dedupeAndSortAccounts(out), true, SaveAccountBook(out)
+}
+
+func UpdateAccountNote(entries []AccountEntry, account, regionCode, note string) ([]AccountEntry, bool, error) {
+	acc := strings.TrimSpace(account)
+	reg, err := NormalizeRegion(regionCode)
+	if err != nil {
+		return entries, false, err
+	}
+	note = strings.TrimSpace(note)
+	found := false
+	for i := range entries {
+		if strings.EqualFold(entries[i].Account, acc) && strings.EqualFold(entries[i].Region, reg) {
+			entries[i].Note = note
+			found = true
+			break
+		}
+	}
+	if !found {
+		return entries, false, fmt.Errorf("未找到账号：%s [%s]", acc, RegionLabel(reg))
+	}
+	cleaned := dedupeAndSortAccounts(entries)
+	return cleaned, true, SaveAccountBook(cleaned)
 }
 
 func dedupeAndSortAccounts(list []AccountEntry) []AccountEntry {

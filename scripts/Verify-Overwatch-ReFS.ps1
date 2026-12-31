@@ -1,5 +1,6 @@
 $ErrorActionPreference='Stop'
-$log=Join-Path $PSScriptRoot 'verify-refs.log'
+. (Join-Path $PSScriptRoot 'Get-Settings.ps1')
+$log=Join-Path $root 'verify-refs.log'
 function Log($s){Add-Content -LiteralPath $log -Encoding UTF8 -Value ("{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date),$s)}
 function Hash([string]$p){$stream=[IO.File]::OpenRead($p);$sha=[Security.Cryptography.SHA256]::Create();try{[BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','')}finally{$sha.Dispose();$stream.Dispose()}}
 function Verify($src,$dst) {
@@ -19,9 +20,8 @@ function Verify($src,$dst) {
 }
 try{
   Log 'BEGIN'
-  $d=[IO.DriveInfo]::new('R:\')
-  if($d.DriveFormat -ne 'ReFS' -or $d.VolumeLabel -ne 'Overwatch-ReFS'){throw 'Wrong R: volume'}
-  Verify 'C:\Program Files (x86)\Overwatch' 'R:\Overwatch-CN'
-  Verify (Join-Path $PSScriptRoot 'Overwatch') 'R:\Overwatch-Global'
+  AssertVolume
+  Verify $cfg.CNSource $cnFolder
+  Verify $cfg.GlobalSource $globalFolder
   Log 'SUCCESS'
 }catch{Log ('ERROR: '+$_.Exception.Message);exit 1}
